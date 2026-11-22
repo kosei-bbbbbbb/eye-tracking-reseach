@@ -24,7 +24,7 @@ import re
 from collections import Counter, defaultdict
 from itertools import groupby
 from pathlib import Path
-from statistics import fmean, median_low, pstdev, pvariance
+from statistics import fmean, pstdev, pvariance
 from tempfile import TemporaryDirectory
 
 from sync_tobii_multi import KEY, PHASES, csv_rows, finite, identity, writer
@@ -42,6 +42,7 @@ FONT_PX = 32                              # 実験アプリの READING_FONT_PX
 TEXT_WIDTH_PX = 1720                      # 実験アプリの READING_MAX_WIDTH_PX（本文欄は画面中央）
 CHARS_PER_LINE = 52                       # 全角で1行に入る文字数（(1720 - 余白) / 32）
 TEXT_MARGIN_PX = 40                       # 本文欄の左右に許す誤差
+FIRST_LINE_MIN_SHARE = 0.25               # 最も注視の多い行の25%以上の注視がある行を「本文の行」とみなす
 # 参加者×日ごと（z_）と参加者×日×難易度ごと（zc_）に標準化（z得点）する列。
 # 瞳孔径などは人や日によって基準値が違うため。難易度ごとの標準化は、
 # 「難しい文章ほどゆっくり読む」といった難易度の影響を取り除くため。
@@ -268,13 +269,13 @@ def add_line_features(trial_rows, text_fixations):
             lo, hi = text_x_range(row)
             ys += [f["y"] for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
         phase = line_phase(ys)
-        firsts = []
-        for row in rows:
-            lo, hi = text_x_range(row)
-            inside = [f for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
-            if inside:
-                firsts.append(math.floor((inside[0]["y"] - phase) / LINE_PITCH_PX))
-        first_bin = median_low(firsts) if firsts else None
+        # 1行目 = 注視が多く集まっている行のうち一番上の行。
+        # （文章画面に切り替わった直後は、視線が前の画面のボタンの位置に残っていることがあるので、
+        #   「各試行の最初の注視」は1行目の手がかりにならない）
+        bins = Counter(math.floor((y - phase) / LINE_PITCH_PX) for y in ys)
+        busiest = max(bins.values()) if bins else 0
+        dense = [b for b, n in bins.items() if n >= FIRST_LINE_MIN_SHARE * busiest]
+        first_bin = min(dense) if dense else None
         for row in rows:
             row.update(line_features(row, text_fixations[row["trial_id"]], phase, first_bin))
 
@@ -430,6 +431,8 @@ def run(args):
         seen.update(keys)
         tops = sorted({round(r["text_line_top_px"], 1) for r in trial_rows if r["text_line_top_px"] is not None})
         print(f"  推定した1行目の上端 [px]（録画区間ごと）: {tops}")
+        if tops and max(tops) - min(tops) >= LINE_PITCH_PX / 2:
+            print("  ！注意: 録画区間の間で1行目の位置が半行以上ずれています。行の特徴量を確認してください。")
         phases.extend(phase_rows)
         trials.extend(trial_rows)
     add_z_scores(trials, "z_", KEY[:2])

@@ -308,16 +308,57 @@ def sync_segment(segment, number, path, manual_us, scale, samples, phases, event
 
 
 def discover_recordings(path):
-    """Excel/CSV/TSV内の録画名を初出順に収集する。"""
-    found = []
-    seen = set()
+    """Excel/CSV/TSV内の録画名を、録画の開始時刻（Computer timestamp）の順に収集する。
+
+    以前はファイル内に出てくる順（初出順）にしていたが、Pro Lab の書き出しでは録画が
+    時刻順に並ぶとは限らない（録画名の順になることがある）ので、時刻で並べ直す。
+    戻り値: [{"name", "start_us", "end_us"}, ...]（開始時刻の早い順）
+    """
+    info = {}
     with tobii_rows(path) as (_, rows):
         for row in rows:
             name = str(row.get("recording name") or "").strip()
-            if name and name not in seen:
-                seen.add(name)
-                found.append(name)
-    return found
+            if not name:
+                continue
+            ct = finite(row.get("computer timestamp"))
+            item = info.setdefault(name, {"name": name, "first": None, "last": None,
+                                          "record_start": None, "record_end": None})
+            if ct is None:
+                continue
+            item["first"] = ct if item["first"] is None else min(item["first"], ct)
+            item["last"] = ct if item["last"] is None else max(item["last"], ct)
+            if row.get("event") == "RecordingStart":
+                item["record_start"] = ct
+            elif row.get("event") == "RecordingEnd":
+                item["record_end"] = ct
+    found = []
+    for item in info.values():
+        start = item["record_start"] if item["record_start"] is not None else item["first"]
+        end = item["record_end"] if item["record_end"] is not None else item["last"]
+        if start is None:
+            raise ValueError(f"録画 {item['name']} に Computer timestamp がありません。")
+        found.append({"name": item["name"], "start_us": start, "end_us": end})
+    return sorted(found, key=lambda r: r["start_us"])
+
+
+def check_assignment(segments, recordings):
+    """各区間の SYNC（QPC）が、対応づけた録画の時間内にあるかを確かめる。
+
+    QPC がないイベントログ（--anchor を使う古い記録）では確かめられないので何もしない。
+    合わない場合は、時間的にその区間を含む録画名を示してエラーにする。
+    """
+    problems = []
+    for number, rec in zip(sorted(segments), recordings):
+        anchor = finite(segments[number]["anchor"].get("qpc_us"))
+        if anchor is None:
+            return
+        if not rec["start_us"] <= anchor <= rec["end_us"]:
+            containing = [r["name"] for r in recordings if r["start_us"] <= anchor <= r["end_us"]]
+            problems.append(f"区間{number}のSYNCは {rec['name']} の時間内にありません"
+                            f"（時間的に含む録画: {containing or 'なし'}）")
+    if problems:
+        raise ValueError("録画と区間の対応が時刻と合いません。\n  " + "\n  ".join(problems)
+                         + "\n  別の日・別の参加者の録画が混ざっていないか確認し、不要な録画は --exclude で指定してください。")
 
 
 def xlsx_to_tsv(path, output_dir):
@@ -368,14 +409,19 @@ def choose_files(args, session, segments):
     if path.suffix.lower() == ".xlsx":
         path = xlsx_to_tsv(path, session / "sync")
     print("録画名を確認しています...")
-    names =[n for n in discover_recordings(path) if n not in args.exclude]
+    recordings = [r for r in discover_recordings(path) if r["name"] not in args.exclude]
+    names = [r["name"] for r in recordings]
     if len(names) != len(segments):
         raise ValueError(
             f"有効な録画数 {len(names)} と実験側の録画区間数 {len(segments)} が一致しません。"
-            f" 録画名: {names}。不要な録画は --exclude で指定してください。")
-    print("録画の対応（開始順）:")
-    for number, name in zip(sorted(segments), names):
-        print(f"  区間{number} = {name}")
+            f" 録画名（開始時刻順）: {names}。不要な録画は --exclude で指定してください。")
+    print("録画の対応（開始時刻順）:")
+    first = recordings[0]["start_us"]
+    for number, rec in zip(sorted(segments), recordings):
+        print(f"  区間{number} = {rec['name']}"
+              f"（最初の録画開始から {(rec['start_us'] - first) / 60e6:.1f} 分後に開始、"
+              f"長さ {(rec['end_us'] - rec['start_us']) / 60e6:.1f} 分）")
+    check_assignment(segments, recordings)
     return {number: (path, name) for number, name in zip(sorted(segments), names)}
 
 
