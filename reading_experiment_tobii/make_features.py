@@ -6,8 +6,16 @@ results/features に出力する。1日目と2日目、複数の参加者をま�
 
 出力
   phase_summary.csv   画面（読書・問題前自信度・問題・問題後アンケート）ごとの特徴量
-  trial_features.csv  1試行1行。行動ログ + 読書画面の特徴量(text_) + 打ち切り + 状態ラベル + 標準化値(z_)
+  trial_features.csv  1試行1行。行動ログ + 読書画面の特徴量(text_) + 打ち切り + 状態ラベル
+                      + 標準化値（z_: 参加者×日ごと、zc_: 参加者×日×難易度ごと）
   label_summary.csv   参加者・日・難易度ごとの件数
+
+改修点（元のプログラムからの変更）
+  - 状態ラベル state_label を「参加者×日ごとの問題前自信度の平均」を閾値にする方式に変更。
+    元の固定閾値（4以上/2以下、3は other）のラベルは state_label_fixed として残す。
+  - 読書画面に「行」に関する特徴量を追加（注視した行の割合、最後の行まで読んだか、
+    読み返しの割合、最後の行に着くまでの時間の割合、本文の外への注視の割合など）。
+  - 参加者×日×難易度ごとの z 得点（zc_）を追加。
 """
 import argparse
 import csv
@@ -16,7 +24,7 @@ import re
 from collections import Counter, defaultdict
 from itertools import groupby
 from pathlib import Path
-from statistics import fmean, pstdev, pvariance
+from statistics import fmean, median_low, pstdev, pvariance
 from tempfile import TemporaryDirectory
 
 from sync_tobii_multi import KEY, PHASES, csv_rows, finite, identity, writer
@@ -30,11 +38,20 @@ SAMPLE_HZ = 60                            # アイトラッカーのサンプリ
 MIN_VALID_RATIO = 0.8                     # 有効な視線の割合がこれ未満の画面は low_valid_gaze
 LINE_PITCH_PX = 60                        # 実験アプリの READING_LINE_PITCH_PX と同じ値
 REGRESSION_MIN_PX = 32                    # 同じ行で1文字分（READING_FONT_PX）以上左へ戻ったら逆行
-# 参加者×日ごとに標準化（z得点）する列。瞳孔径などは人や日によって基準値が違うため。
+FONT_PX = 32                              # 実験アプリの READING_FONT_PX
+TEXT_WIDTH_PX = 1720                      # 実験アプリの READING_MAX_WIDTH_PX（本文欄は画面中央）
+CHARS_PER_LINE = 52                       # 全角で1行に入る文字数（(1720 - 余白) / 32）
+TEXT_MARGIN_PX = 40                       # 本文欄の左右に許す誤差
+# 参加者×日ごと（z_）と参加者×日×難易度ごと（zc_）に標準化（z得点）する列。
+# 瞳孔径などは人や日によって基準値が違うため。難易度ごとの標準化は、
+# 「難しい文章ほどゆっくり読む」といった難易度の影響を取り除くため。
 Z_COLUMNS = (
     "reading_time_sec", "answer_time_sec",
-    "text_fixation_mean_ms", "text_fixations_per_sec", "text_regression_rate",
-    "text_forward_saccade_mean_px", "text_pupil_mean_mm",
+    "text_fixation_mean_ms", "text_fixation_sd_ms", "text_fixations_per_sec",
+    "text_regression_rate", "text_forward_saccade_mean_px", "text_pupil_mean_mm",
+    "text_time_per_char_ms", "text_fixations_per_char", "text_line_regressions_per_line",
+    "text_line_coverage", "text_reread_fixation_ratio", "text_first_pass_ratio",
+    "text_off_text_fixation_ratio",
 )
 
 TIMEOUT_RE = re.compile(r"TEXT_\d+_TIMEOUT")
@@ -42,12 +59,32 @@ LABELS = ("overconfidence", "non_understanding", "appropriate_understanding",
           "low_confidence_correct", "other")
 
 
-def classify(trial):
-    """正誤 × 問題前の自信度で状態ラベルを付ける（自信度3は other）。"""
+def check_trial(trial):
     confidence = int(trial["pre_question_confidence"])
     correct = int(trial["correct"])
     if correct not in (0, 1) or confidence not in range(1, 6):
         raise ValueError(f"試行{trial['trial_id']}: 正誤または問題前自信度が不正です。")
+    return confidence, correct
+
+
+def classify(trial, threshold):
+    """正誤 × 問題前の自信度で状態ラベルを付ける。
+
+    自信度が threshold（その参加者×日の平均）より大きければ「高い」、以下なら「低い」。
+    threshold が None（その日の自信度がすべて同じ値）のときは高・低に分けられないので other。
+    """
+    confidence, correct = check_trial(trial)
+    if threshold is None:
+        return "other"
+    high = confidence > threshold
+    if correct:
+        return "appropriate_understanding" if high else "low_confidence_correct"
+    return "overconfidence" if high else "non_understanding"
+
+
+def classify_fixed(trial):
+    """元の固定閾値のラベル（4以上が高い、2以下が低い、3は other）。比較用に残す。"""
+    confidence, correct = check_trial(trial)
     if correct:
         if confidence >= 4:
             return "appropriate_understanding"
@@ -58,6 +95,12 @@ def classify(trial):
     elif confidence <= 2:
         return "non_understanding"
     return "other"
+
+
+def confidence_threshold(behavior):
+    """その日の問題前自信度の平均。全試行が同じ値なら None。"""
+    values = [int(row["pre_question_confidence"]) for row in behavior]
+    return fmean(values) if len(set(values)) > 1 else None
 
 
 def valid_eye(value):
@@ -98,6 +141,7 @@ def reading_path(fixations):
 
 
 def metrics(samples, trial, window, hz, threshold):
+    """1画面分の特徴量と、時間順の注視のリスト（行の特徴量の計算に使う）を返す。"""
     duration = float(window["phase_duration_sec"])
     width, height = float(trial["screen_width"]), float(trial["screen_height"])
     expected = hz * duration
@@ -189,7 +233,91 @@ def metrics(samples, trial, window, hz, threshold):
     if not has_movement:
         path = dict.fromkeys(path)
     result.update(path)
-    return result
+    return result, (ordered if has_movement else [])
+
+
+# ===== 行の特徴量 =====
+# 行の位置はログに無いので、注視点の y 座標から推定する。
+#   1. 行の高さは LINE_PITCH_PX で固定なので、注視点の y は60pxごとに山ができる。
+#      録画区間（＝キャリブレーション）ごとに、その周期の位相から行の境界を求める。
+#   2. どの行が1行目かは、「各試行の最初の注視はほぼ1行目」という性質から決める。
+def text_x_range(trial):
+    center = float(trial["screen_width"]) / 2
+    return center - TEXT_WIDTH_PX / 2 - TEXT_MARGIN_PX, center + TEXT_WIDTH_PX / 2 + TEXT_MARGIN_PX
+
+
+def line_phase(ys):
+    """y 座標の60px周期の位相から、行の境界のずれ（0〜LINE_PITCH_PX）を求める。"""
+    if not ys:
+        return 0.0
+    w = 2 * math.pi / LINE_PITCH_PX
+    c = sum(math.cos(w * y) for y in ys)
+    s = sum(math.sin(w * y) for y in ys)
+    center = math.atan2(s, c) / w            # 行の中央が並ぶ位置（mod 60）
+    return (center - LINE_PITCH_PX / 2) % LINE_PITCH_PX
+
+
+def add_line_features(trial_rows, text_fixations):
+    """1日分の試行に、行に関する特徴量を追加する（録画区間ごとに行の境界を推定）。"""
+    by_segment = defaultdict(list)
+    for row in trial_rows:
+        by_segment[row["recording_segment"]].append(row)
+    for rows in by_segment.values():
+        ys = []
+        for row in rows:
+            lo, hi = text_x_range(row)
+            ys += [f["y"] for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
+        phase = line_phase(ys)
+        firsts = []
+        for row in rows:
+            lo, hi = text_x_range(row)
+            inside = [f for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
+            if inside:
+                firsts.append(math.floor((inside[0]["y"] - phase) / LINE_PITCH_PX))
+        first_bin = median_low(firsts) if firsts else None
+        for row in rows:
+            row.update(line_features(row, text_fixations[row["trial_id"]], phase, first_bin))
+
+
+def line_features(trial, fixations, phase, first_bin):
+    length = float(trial["length"])
+    n_lines = max(1, math.ceil(length / CHARS_PER_LINE))
+    reading = finite(trial.get("reading_time_sec"))
+    out = {
+        "text_n_lines_est": n_lines,
+        "text_line_top_px": None if first_bin is None else phase + first_bin * LINE_PITCH_PX,
+        "text_time_per_char_ms": reading * 1000 / length if reading is not None and length else None,
+    }
+    names = ("text_fixations_per_char", "text_line_regressions_per_line", "text_line_coverage",
+             "text_reached_last_line", "text_reread_fixation_ratio", "text_first_pass_ratio",
+             "text_off_text_fixation_ratio")
+    if not fixations or first_bin is None:
+        return {**out, **dict.fromkeys(names)}
+    lo, hi = text_x_range(trial)
+    lines, dwell = [], []
+    for f in fixations:
+        line = math.floor((f["y"] - phase) / LINE_PITCH_PX) - first_bin
+        if lo <= f["x"] <= hi and 0 <= line <= n_lines:  # 行数は推定なので1行の余裕を持たせる
+            lines.append(line)
+            dwell.append(f["dwell"])
+    if not lines:
+        return {**out, **dict.fromkeys(names), "text_off_text_fixation_ratio": 1.0}
+    running, reread = -1, 0
+    for line in lines:
+        reread += line < running
+        running = max(running, line)
+    last = next((i for i, line in enumerate(lines) if line >= n_lines - 1), None)
+    total = sum(dwell)
+    return {
+        **out,
+        "text_fixations_per_char": len(lines) / length,
+        "text_line_regressions_per_line": sum(b < a for a, b in zip(lines, lines[1:])) / n_lines,
+        "text_line_coverage": min(1.0, len(set(lines)) / n_lines),
+        "text_reached_last_line": int(last is not None),
+        "text_reread_fixation_ratio": reread / len(lines),
+        "text_first_pass_ratio": sum(dwell[:last + 1]) / total if last is not None and total else 1.0,
+        "text_off_text_fixation_ratio": 1 - len(lines) / len(fixations),
+    }
 
 
 def read_timeouts(session, prefix):
@@ -210,10 +338,12 @@ def read_phases(session, hz, threshold):
     trials = {identity(row, trial_cols): row for row in behavior}
     if not trials or len(trials) != len(behavior):
         raise ValueError(f"{session} に重複試行または空の行動ログがあります。")
+    conf_threshold = confidence_threshold(behavior)
     timeouts = read_timeouts(session, prefix)
     windows = csv_rows(session / "sync" / "phase_windows.csv")
     observed = set()
     phase_rows, trial_rows = [], []
+    text_fixations = {}
     with (session / "sync" / "synced_gaze_samples.csv").open(encoding="utf-8-sig", newline="") as stream:
         groups = groupby(csv.DictReader(stream), key=lambda row: identity(row, KEY))
         current = next(groups, None)
@@ -231,12 +361,15 @@ def read_phases(session, hz, threshold):
                 current = next(groups, None)
             if len(samples) != int(window["sample_count"]):
                 raise ValueError("同期ファイル間のサンプル数が一致しません。同期をやり直してください。")
-            values = metrics(samples, trial, window, hz, threshold)
+            values, fixations = metrics(samples, trial, window, hz, threshold)
             phase_rows.append({**window, "condition": trial["condition"], **values})
             if phase == "text":
+                text_fixations[trial["trial_id"]] = fixations
                 trial_rows.append({
                     **trial,
-                    "state_label": classify(trial),
+                    "state_label": classify(trial, conf_threshold),
+                    "state_label_fixed": classify_fixed(trial),
+                    "confidence_threshold": conf_threshold,
                     "text_timeout": int(trial["trial_id"] in timeouts),
                     "text_sync_method": window["sync_method"],
                     "text_phase_duration_sec": window["phase_duration_sec"],
@@ -244,14 +377,15 @@ def read_phases(session, hz, threshold):
                 })
         if current is not None or len(observed) != len(trials) * len(PHASES):
             raise ValueError("同期ファイルに未対応の視線行または画面区間があります。")
+    add_line_features(trial_rows, text_fixations)
     return phase_rows, trial_rows
 
 
-def add_z_scores(trials):
-    """参加者×日ごとに z 得点を付ける。平均と標準偏差は quality_flag が ok の試行から求める。"""
+def add_z_scores(trials, prefix, group_columns):
+    """group_columns ごとに z 得点を付ける。平均と標準偏差は quality_flag が ok の試行から求める。"""
     groups = defaultdict(list)
     for trial in trials:
-        groups[identity(trial, KEY[:2])].append(trial)
+        groups[identity(trial, group_columns)].append(trial)
     for rows in groups.values():
         for column in Z_COLUMNS:
             reference = [finite(r.get(column)) for r in rows if r["text_quality_flag"] == "ok"]
@@ -260,7 +394,7 @@ def add_z_scores(trials):
             sd = pstdev(reference) if len(reference) > 1 else 0
             for r in rows:
                 value = finite(r.get(column))
-                r[f"z_{column}"] = (value - mean) / sd if value is not None and sd else None
+                r[f"{prefix}{column}"] = (value - mean) / sd if value is not None and sd else None
 
 
 def summarize(trials):
@@ -294,9 +428,12 @@ def run(args):
         if seen & keys or len(keys) != 1:
             raise ValueError("同じ参加者・実施日が重複しているか、同じフォルダに混在しています。")
         seen.update(keys)
+        tops = sorted({round(r["text_line_top_px"], 1) for r in trial_rows if r["text_line_top_px"] is not None})
+        print(f"  推定した1行目の上端 [px]（録画区間ごと）: {tops}")
         phases.extend(phase_rows)
         trials.extend(trial_rows)
-    add_z_scores(trials)
+    add_z_scores(trials, "z_", KEY[:2])
+    add_z_scores(trials, "zc_", KEY[:2] + ("condition",))
 
     args.out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.out) as temp:
@@ -311,10 +448,12 @@ def run(args):
             (stage / name).replace(args.out / name)
 
     labels = Counter(t["state_label"] for t in trials)
+    fixed = Counter(t["state_label_fixed"] for t in trials)
     print(f"解析完了: {len(seen)}日分 / {len(trials)}試行 / {len(phases)}画面 / {args.out.resolve()}")
     print("  読書画面の quality ok:", sum(t["text_quality_flag"] == "ok" for t in trials),
           "/ 時間切れ:", sum(t["text_timeout"] for t in trials))
-    print("  状態ラベル:", ", ".join(f"{name} {labels[name]}" for name in LABELS))
+    print("  状態ラベル（平均基準）:", ", ".join(f"{name} {labels[name]}" for name in LABELS))
+    print("  状態ラベル（固定閾値）:", ", ".join(f"{name} {fixed[name]}" for name in LABELS))
 
 
 def discover_sessions(root):

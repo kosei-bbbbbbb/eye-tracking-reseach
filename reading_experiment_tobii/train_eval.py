@@ -1,0 +1,251 @@
+"""make_features.py の出力（trial_features.csv）を使い、参加者単位の交差検証でモデルを評価する。
+
+使い方:
+    python train_eval.py                       # results/features/trial_features.csv を使う
+    python train_eval.py --permutations 1000   # 並べ替え検定も行う（時間がかかる）
+    python train_eval.py --features dummy/results/features/trial_features.csv --out dummy/results/model
+
+出力（--out、初期値は results/model）:
+    cv_summary.csv            モデルごとのマクロF1・バランス精度（参加者ごとの平均±SD）とクラス別F1
+    cv_per_participant.csv    参加者ごとの成績
+    confusion_<モデル名>.png  混同行列（全参加者分をまとめたもの）
+    feature_importance.png    並べ替え重要度（ランダムフォレスト、テスト参加者で計算）
+    permutation_test.png      並べ替え検定（--permutations を指定したとき）
+"""
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score
+from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+# ===== 設定 =====
+FEATURES_CSV = SCRIPT_DIR / "results" / "features" / "trial_features.csv"
+OUT_DIR = SCRIPT_DIR / "results" / "model"
+LABEL_COLUMN = "state_label"          # 固定閾値のラベルで比べるなら "state_label_fixed"
+LABEL_NAMES = {                       # 図や表で使う日本語名（この3クラスを分類する）
+    "appropriate_understanding": "適正",
+    "overconfidence": "過信",
+    "non_understanding": "未理解",
+}
+# 標準化の種類: "zc_" = 参加者×日×難易度ごと（難易度の影響を除く）、"z_" = 参加者×日ごと
+Z_PREFIX = "zc_"
+# 使う特徴量（make_features.py の Z_COLUMNS にある列は Z_PREFIX 付きの列を使う）
+FEATURES = [
+    "text_time_per_char_ms",
+    "text_fixations_per_char",
+    "text_fixation_mean_ms",
+    "text_fixation_sd_ms",
+    "text_fixations_per_sec",
+    "text_regression_rate",
+    "text_line_regressions_per_line",
+    "text_forward_saccade_mean_px",
+    "text_line_coverage",
+    "text_reread_fixation_ratio",
+    "text_first_pass_ratio",
+    "text_off_text_fixation_ratio",
+    "text_pupil_mean_mm",
+]
+RAW_FEATURES = ["text_timeout", "text_reached_last_line"]  # 0/1 なので標準化しないで使う
+EXCLUDE_TIMEOUT = False   # True にすると45秒の時間切れ試行を除外
+RANDOM_STATE = 0
+
+
+def setup_japanese_font():
+    from matplotlib import font_manager
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    for name in ["Meiryo", "Yu Gothic", "BIZ UDGothic", "MS Gothic", "Hiragino Sans",
+                 "Noto Sans CJK JP", "IPAexGothic", "Noto Sans CJK TC"]:
+        if name in names:
+            plt.rcParams["font.family"] = name
+            return
+
+
+def models():
+    rs = RANDOM_STATE
+    return {
+        "ベースライン（最多クラス）": DummyClassifier(strategy="most_frequent"),
+        "ベースライン（ランダム）": DummyClassifier(strategy="stratified", random_state=rs),
+        # 視線を使わず、難易度と文章の長さだけで当てるモデル。
+        # 視線のモデルがこれを上回らなければ「難しさ」を当てているだけの可能性がある。
+        "ベースライン（難易度・文章長のみ）": make_pipeline(
+            StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000)),
+        "ロジスティック回帰": make_pipeline(
+            SimpleImputer(strategy="median", keep_empty_features=True), StandardScaler(),
+            LogisticRegression(class_weight="balanced", max_iter=2000)),
+        "ランダムフォレスト": make_pipeline(
+            SimpleImputer(strategy="median", keep_empty_features=True),
+            RandomForestClassifier(n_estimators=300, min_samples_leaf=5, class_weight="balanced",
+                                   random_state=rs, n_jobs=-1)),
+    }
+
+
+def load(path):
+    df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
+    n_all = len(df)
+    df = df[df["text_quality_flag"] == "ok"]
+    n_quality = len(df)
+    if EXCLUDE_TIMEOUT:
+        df = df[df["text_timeout"] == 0]
+    df = df[df[LABEL_COLUMN].isin(LABEL_NAMES)].copy()
+    print(f"全試行 {n_all} → 視線の品質OK {n_quality} → 分析に使う3クラス {len(df)}")
+    df["label"] = df[LABEL_COLUMN].map(LABEL_NAMES)
+    cols = []
+    for f in FEATURES:
+        name = f"{Z_PREFIX}{f}" if f"{Z_PREFIX}{f}" in df else f
+        if name in df and df[name].notna().mean() >= 0.5:
+            cols.append(name)
+        else:
+            print(f"  注意: 特徴量 {f} が無いか半分以上が空なので使いません")
+    cols += [f for f in RAW_FEATURES if f in df and df[f].notna().mean() >= 0.5]
+    return df.reset_index(drop=True), cols
+
+
+def cv_predict(model, X, y, groups):
+    pred = np.empty(len(y), dtype=object)
+    for train, test in LeaveOneGroupOut().split(X, y, groups):
+        model.fit(X.iloc[train], y[train])
+        pred[test] = model.predict(X.iloc[test])
+    return pred
+
+
+def mean_macro_f1(y, pred, groups, labels):
+    return float(np.mean([f1_score(y[groups == g], pred[groups == g], labels=labels,
+                                   average="macro", zero_division=0) for g in np.unique(groups)]))
+
+
+def permutation_test(df, X, y, groups, labels, n_perm, model_name, out):
+    """参加者×日の中でラベルをシャッフルし、偶然でどれくらいの成績が出るかを調べる。
+    p値 = (シャッフル後の成績が実際の成績以上だった回数 + 1) / (n_perm + 1)"""
+    model = models()[model_name]
+    real = mean_macro_f1(y, cv_predict(model, X, y, groups), groups, labels)
+    rng = np.random.default_rng(RANDOM_STATE)
+    keys = (df["participant_id"].astype(str) + "_" + df["session_day"].astype(str)).to_numpy()
+    null = []
+    for i in range(n_perm):
+        ys = y.copy()
+        for k in np.unique(keys):
+            idx = np.flatnonzero(keys == k)
+            ys[idx] = rng.permutation(ys[idx])
+        null.append(mean_macro_f1(ys, cv_predict(model, X, ys, groups), groups, labels))
+        print(f"\r  並べ替え検定 {i + 1}/{n_perm}", end="", flush=True)
+    null = np.array(null)
+    p = (np.sum(null >= real) + 1) / (n_perm + 1)
+    print(f"\n[{model_name}] 実際のマクロF1 = {real:.3f} / シャッフル時の平均 = {null.mean():.3f} "
+          f"(95%点 {np.percentile(null, 95):.3f}) / p = {p:.4f}")
+    fig, ax = plt.subplots(figsize=(6, 3.2))
+    ax.hist(null, bins=20, color="#9AA5B1")
+    ax.axvline(real, color="#C44E52", lw=2, label=f"実際の成績 {real:.3f}")
+    ax.set_xlabel("マクロF1（参加者単位の交差検証）")
+    ax.set_ylabel("回数")
+    ax.set_title(f"並べ替え検定（{model_name}, {n_perm}回, p = {p:.4f}）", fontsize=10)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out / "permutation_test.png", dpi=120)
+    plt.close(fig)
+
+
+def plot_confusion(y, pred, labels, name, out):
+    cm = confusion_matrix(y, pred, labels=labels)
+    rate = cm / cm.sum(axis=1, keepdims=True).clip(min=1)
+    fig, ax = plt.subplots(figsize=(4.6, 4))
+    ax.imshow(rate, cmap="Blues", vmin=0, vmax=1)
+    for i in range(len(labels)):
+        for j in range(len(labels)):
+            ax.text(j, i, f"{cm[i, j]}\n({rate[i, j]:.0%})", ha="center", va="center",
+                    color="white" if rate[i, j] > 0.5 else "black", fontsize=9)
+    ax.set_xticks(range(len(labels)), labels)
+    ax.set_yticks(range(len(labels)), labels)
+    ax.set_xlabel("予測")
+    ax.set_ylabel("正解ラベル")
+    ax.set_title(name, fontsize=10)
+    fig.tight_layout()
+    fig.savefig(out / f"confusion_{name}.png", dpi=120)
+    plt.close(fig)
+
+
+def plot_importance(imp, cols, out):
+    order = np.argsort(imp)
+    fig, ax = plt.subplots(figsize=(6.5, 0.35 * len(cols) + 1))
+    ax.barh(np.array(cols)[order], imp[order], color="#4C72B0")
+    ax.axvline(0, color="gray", lw=0.8)
+    ax.set_xlabel("並べ替え重要度（マクロF1の低下量）")
+    ax.set_title("ランダムフォレストの特徴量の重要度", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(out / "feature_importance.png", dpi=120)
+    plt.close(fig)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--features", type=Path, default=FEATURES_CSV, help="trial_features.csv の場所")
+    ap.add_argument("--out", type=Path, default=OUT_DIR, help="出力先フォルダ")
+    ap.add_argument("--permutations", type=int, default=0, help="並べ替え検定の回数（0なら行わない）")
+    ap.add_argument("--perm-model", default="ロジスティック回帰", help="並べ替え検定に使うモデル")
+    args = ap.parse_args()
+    setup_japanese_font()
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    df, cols = load(args.features)
+    X, y = df[cols], df["label"].to_numpy()
+    groups = df["participant_id"].astype(str).to_numpy()
+    if len(np.unique(groups)) < 2:
+        raise SystemExit("参加者単位の交差検証には2人以上のデータが必要です。")
+    X_difficulty = pd.get_dummies(df["condition"], dtype=float).assign(length=df["length"].astype(float))
+    labels = [l for l in LABEL_NAMES.values() if l in set(y)]
+    print(f"参加者 {len(np.unique(groups))}人 / 特徴量 {len(cols)}個 / 標準化 {Z_PREFIX}")
+    print(pd.Series(y).value_counts().to_string(), "\n")
+
+    summary, per_part, importances = [], [], []
+    for name, model in models().items():
+        Xm = X_difficulty if "難易度" in name else X
+        pred = np.empty(len(y), dtype=object)
+        for train, test in LeaveOneGroupOut().split(Xm, y, groups):
+            model.fit(Xm.iloc[train], y[train])
+            pred[test] = model.predict(Xm.iloc[test])
+            per_part.append({"model": name, "participant_id": groups[test[0]], "n": len(test),
+                             "macro_f1": f1_score(y[test], pred[test], labels=labels, average="macro", zero_division=0),
+                             "balanced_acc": balanced_accuracy_score(y[test], pred[test])})
+            if name == "ランダムフォレスト":
+                imp = permutation_importance(model, Xm.iloc[test], y[test], scoring="f1_macro",
+                                             n_repeats=5, random_state=RANDOM_STATE, n_jobs=-1)
+                importances.append(imp.importances_mean)
+        pp = pd.DataFrame([r for r in per_part if r["model"] == name])
+        per_class = f1_score(y, pred, labels=labels, average=None, zero_division=0)
+        summary.append({"model": name,
+                        "macro_f1_mean": pp["macro_f1"].mean(), "macro_f1_sd": pp["macro_f1"].std(),
+                        "balanced_acc_mean": pp["balanced_acc"].mean(), "balanced_acc_sd": pp["balanced_acc"].std(),
+                        **{f"f1_{l}": v for l, v in zip(labels, per_class)}})
+        plot_confusion(y, pred, labels, name, args.out)
+
+    summary = pd.DataFrame(summary)
+    summary.to_csv(args.out / "cv_summary.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(per_part).to_csv(args.out / "cv_per_participant.csv", index=False, encoding="utf-8-sig")
+    plot_importance(np.mean(importances, axis=0), cols, args.out)
+
+    print("=== 参加者単位の交差検証の結果（平均 ± SD） ===")
+    for _, r in summary.iterrows():
+        print(f"{r['model']:<20} マクロF1 {r['macro_f1_mean']:.3f} ± {r['macro_f1_sd']:.3f}   "
+              f"バランス精度 {r['balanced_acc_mean']:.3f} ± {r['balanced_acc_sd']:.3f}   "
+              + "  ".join(f"F1[{l}] {r[f'f1_{l}']:.2f}" for l in labels))
+    print(f"\n（3クラスのチャンスレベル: バランス精度 ≈ {1 / len(labels):.3f}）")
+    print(f"図と表を保存しました: {args.out.resolve()}")
+    if args.permutations:
+        permutation_test(df, X, y, groups, labels, args.permutations, args.perm_model, args.out)
+
+
+if __name__ == "__main__":
+    main()
