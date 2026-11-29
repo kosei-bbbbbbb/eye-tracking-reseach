@@ -30,6 +30,9 @@ STIMULUS_COLUMNS = (
     "choice_A", "choice_B", "choice_C", "choice_D", "correct_answer",
 )
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+# 難易度の割り当て表（participant_id, group, day, block_1, block_2, block_3 の列）。
+# このファイルがなければ、実験開始時に選択画面が出る。
+ASSIGNMENT_PATH = Path(__file__).resolve().parent / "assignment.csv"
 
 def make_qpc_clock():
     """Windows QPCをPro LabのComputer timestampと同じマイクロ秒で記録する。"""
@@ -466,24 +469,55 @@ class Experiment:
             messagebox.showerror("練習CSV読み込みエラー", str(exc), parent=self.root)
             return False
 
+    def load_assignment(self):
+        """割り当て表から、この参加者・この日の難易度の並び方（block_1〜3）を読む。"""
+        path = ASSIGNMENT_PATH
+        if not path.is_file():
+            chosen = filedialog.askopenfilename(
+                parent=self.root, title="難易度の割り当て表CSVを選択してください",
+                filetypes=[("CSVファイル", "*.csv"), ("すべてのファイル", "*.*")])
+            if not chosen:
+                raise ValueError(f"割り当て表がありません: {path}")
+            path = Path(chosen)
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            rows = [r for r in csv.DictReader(f)
+                    if (r.get("participant_id") or "").strip().upper() == self.participant_id
+                    and (r.get("day") or "").strip() == str(self.session_day)]
+        if len(rows) != 1:
+            raise ValueError(f"割り当て表に {self.participant_id} の{self.session_day}日目の行が"
+                             f"1行ではありません（{len(rows)}行）。\n{path}")
+        pattern = tuple((rows[0].get(f"block_{i}") or "").strip().lower() for i in (1, 2, 3))
+        if sorted(pattern) != sorted(CONDITIONS):
+            raise ValueError(f"割り当て表の block_1〜3 が easy/medium/hard を1つずつ含んでいません: {pattern}")
+        self.assignment_group = (rows[0].get("group") or "").strip()
+        return pattern
+
     def order_stimuli(self, rows):
-        """CSVに含まれる120問だけを使用。難易度を交互に提示する。"""
+        """割り当て表の並び方で、難易度を1問ずつ交互に提示する。
+
+        例: block_1〜3 が easy, medium, hard なら easy → medium → hard → easy → …
+        同じ難易度の中の順番は、参加者・日ごとに決まった乱数でシャッフルする。
+        """
+        pattern = self.load_assignment()
         rng = random.Random(2026 + self.participant_number * 2 + self.session_day)
         groups = {condition: [] for condition in CONDITIONS}
         for row in rows:
             groups[row["condition"]].append({key: row[key] for key in STIMULUS_COLUMNS})
         for group in groups.values():
             rng.shuffle(group)
-        patterns = [
-            ("easy", "medium", "hard"), ("medium", "hard", "easy"),
-            ("hard", "easy", "medium"), ("easy", "hard", "medium"),
-            ("hard", "medium", "easy"), ("medium", "easy", "hard"),
-        ]
-        pattern = patterns[(self.participant_number - 1 + self.session_day - 1) % len(patterns)]
         ordered = [groups[c][i] for i in range(max(map(len, groups.values())))
                    for c in pattern if i < len(groups[c])]
-        print(f"{self.participant_id} {self.session_day}日目: " +
-              " / ".join(f"{c} {len(groups[c])}問" for c in CONDITIONS))
+        print(f"{self.participant_id} {self.session_day}日目 グループ{self.assignment_group}: "
+              f"{' → '.join(pattern)} の順で交互に提示（" +
+              " / ".join(f"{c} {len(groups[c])}問" for c in CONDITIONS) + "）")
+        # 実験者が割り当て表と見比べてから始められるよう、開始前に確認する。
+        if not messagebox.askokcancel(
+                "出題順の確認",
+                f"{self.participant_id} {self.session_day}日目（グループ{self.assignment_group}）\n\n"
+                f"{' → '.join(pattern)} → … の順で交互に提示します。\n"
+                "割り当て表と合っていればOKを押してください。",
+                parent=self.root):
+            raise ValueError("出題順の確認で中止しました。割り当て表を確認してください。")
         return ordered
 
     def create_result_file(self):

@@ -61,6 +61,11 @@ FEATURES = [
 ]
 RAW_FEATURES = ["text_timeout", "text_reached_last_line"]  # 0/1 なので標準化しないで使う
 EXCLUDE_TIMEOUT = False   # True にすると45秒の時間切れ試行を除外
+# 除外のルール: 視線の品質OKの読書画面がこの数未満の「参加者×日」は、その日をまるごと分析から外す。
+# （120試行の半分。ルールは結果を見る前に決め、全員に同じように当てはめること）
+MIN_OK_TRIALS_PER_DAY = 60
+# ルールとは別に、記録上の理由で外す参加者×日（例: [("P010", 2)]）。理由は卒論とメモに残すこと
+EXCLUDE_SESSIONS = []
 RANDOM_STATE = 0
 
 
@@ -96,6 +101,7 @@ def models():
 def load(path):
     df = pd.read_csv(path, encoding="utf-8-sig", low_memory=False)
     n_all = len(df)
+    df = exclude_sessions(df)
     df = df[df["text_quality_flag"] == "ok"]
     n_quality = len(df)
     if EXCLUDE_TIMEOUT:
@@ -112,6 +118,24 @@ def load(path):
             print(f"  注意: 特徴量 {f} が無いか半分以上が空なので使いません")
     cols += [f for f in RAW_FEATURES if f in df and df[f].notna().mean() >= 0.5]
     return df.reset_index(drop=True), cols
+
+
+def exclude_sessions(df):
+    """品質のルール（MIN_OK_TRIALS_PER_DAY）と EXCLUDE_SESSIONS で、参加者×日ごと除外する。"""
+    key = df["participant_id"].astype(str) + "_day" + df["session_day"].astype(str)
+    ok = (df["text_quality_flag"] == "ok").groupby(key).sum()
+    total = key.value_counts()
+    manual = {f"{p}_day{d}" for p, d in EXCLUDE_SESSIONS}
+    drop = set(ok[ok < MIN_OK_TRIALS_PER_DAY].index) | manual
+    print(f"=== 除外する参加者×日（品質OKの読書画面が {MIN_OK_TRIALS_PER_DAY} 未満、または手動指定） ===")
+    if not drop:
+        print("  なし")
+    for k in sorted(drop):
+        reason = "手動指定" if k in manual else "品質"
+        print(f"  {k}: 品質OK {ok.get(k, 0)} / {total.get(k, 0)} 試行（{reason}）")
+    kept = df[~key.isin(drop)]
+    print(f"  → 残り {kept['participant_id'].nunique()}人 / {key[~key.isin(drop)].nunique()}日分\n")
+    return kept
 
 
 def cv_predict(model, X, y, groups):

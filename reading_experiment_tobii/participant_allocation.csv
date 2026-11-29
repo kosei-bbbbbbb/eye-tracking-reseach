@@ -3,10 +3,10 @@ P001,1,1,easy,medium,hard,P001_day1.csv
 P001,1,2,hard,medium,easy,P001_day2.csv
 P002,2,1,medium,hard,easy,P002_day1.csv
 P002,2,2,easy,hard,medium,P002_day2.csv
-P003,6,1,medium,easy,hard,P003_day1.csv
-P003,6,2,hard,easy,medium,P003_day2.csv
-P004,3,1,hard,easy,medium,P004_day1.csv
-P004,3,2,medium,easy,hard,P004_day2.csv
+P003,3,1,hard,easy,medium,P003_day1.csv
+P003,3,2,medium,easy,hard,P003_day2.csv
+P004,6,1,medium,easy,hard,P004_day1.csv
+P004,6,2,hard,easy,medium,P004_day2.csv
 P005,1,1,easy,medium,hard,P005_day1.csv
 P005,1,2,hard,medium,easy,P005_day2.csv
 P006,4,1,hard,medium,easy,P006_day1.csv
