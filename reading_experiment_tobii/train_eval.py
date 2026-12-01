@@ -35,7 +35,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # ===== 設定 =====
 FEATURES_CSV = SCRIPT_DIR / "results" / "features" / "trial_features.csv"
 OUT_DIR = SCRIPT_DIR / "results" / "model"
-LABEL_COLUMN = "state_label"          # 固定閾値のラベルで比べるなら "state_label_fixed"
+LABEL_COLUMN = "state_label"          # 固定閾値のラベルで比べるなら "state_label_fixed"，平均なら"state_label"
 LABEL_NAMES = {                       # 図や表で使う日本語名（この3クラスを分類する）
     "appropriate_understanding": "適正",
     "overconfidence": "過信",
@@ -51,15 +51,17 @@ FEATURES = [
     "text_fixation_sd_ms",
     "text_fixations_per_sec",
     "text_regression_rate",
-    "text_line_regressions_per_line",
     "text_forward_saccade_mean_px",
-    "text_line_coverage",
-    "text_reread_fixation_ratio",
-    "text_first_pass_ratio",
-    "text_off_text_fixation_ratio",
     "text_pupil_mean_mm",
+    # 行に関する特徴量は、行番号を使わない「相対的な動き」の版を使う（縦方向の精度が低い参加者でも計算できる）
+    "text_rel_line_regressions_per_line",   # 前の行に戻った回数（行数あたり）
+    "text_rel_line_returns_per_line",       # 改行の回数（行数あたり）。何行分読み進めたかの目安
 ]
-RAW_FEATURES = ["text_timeout", "text_reached_last_line"]  # 0/1 なので標準化しないで使う
+# 行番号（1行目の位置の推定）を使う特徴量。縦方向の精度が低い参加者（P005など）では信用できないので、
+# 使う場合は全員の line_top_px が安定していることを確認してから FEATURES に戻すこと:
+#   text_line_regressions_per_line, text_line_coverage, text_reread_fixation_ratio,
+#   text_first_pass_ratio, text_off_text_fixation_ratio, text_reached_last_line
+RAW_FEATURES = ["text_timeout"]  # 0/1 なので標準化しないで使う
 EXCLUDE_TIMEOUT = False   # True にすると45秒の時間切れ試行を除外
 # 除外のルール: 視線の品質OKの読書画面がこの数未満の「参加者×日」は、その日をまるごと分析から外す。
 # （120試行の半分。ルールは結果を見る前に決め、全員に同じように当てはめること）

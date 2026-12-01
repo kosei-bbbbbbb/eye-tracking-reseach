@@ -79,6 +79,9 @@ SIGNAL = {
 NEUTRAL = SIGNAL["適正"]
 
 
+BLUR = {"trial_sd": 0, "fix_sd": 7}   # 縦方向のずれ（試行ごと）と注視ごとの誤差 [px]
+
+
 def label_from(conf, correct, mean):
     high = conf > mean
     if high and correct:
@@ -134,6 +137,9 @@ def simulate_reading(rng, n_chars, params, speed, limit_ms):
                     reread_budget = int(rng.integers(5, 20))
                     line = int(rng.integers(0, n_lines))
                     ch = int(rng.integers(0, max(1, line_len[line])))
+    # 画面が切り替わった直後、視線が前の画面のボタンの位置に残っている（本物のデータで見られた）
+    if rng.random() < 0.7:
+        fixations.insert(0, (None, None, float(rng.uniform(100, 400))))
     timeout = t >= limit_ms
     return fixations, min(t + rng.uniform(200, 600), limit_ms), timeout
 
@@ -143,8 +149,11 @@ def tobii_samples(rng, fixations, t0_us, rec_name, rec_t0_us, y_offset, bad_tria
     rows, t, em_idx = [], t0_us + 150_000, idx_start
     pupil_base = rng.normal(3.2, 0.3)
     for line, ch, dur in fixations:
-        fx = C.TEXT_LEFT_PX + 16 + ch * C.FONT_PX + C.FONT_PX / 2 + rng.normal(0, 10)
-        fy = C.FIRST_LINE_TOP_PX + line * C.LINE_PITCH_PX + C.LINE_PITCH_PX / 2 + y_offset + rng.normal(0, 7)
+        if line is None:  # 前の画面のボタンの位置（本文より下、画面中央付近）
+            fx, fy = 960 + rng.normal(0, 60), 800 + rng.normal(0, 20)
+        else:
+            fx = C.TEXT_LEFT_PX + 16 + ch * C.FONT_PX + C.FONT_PX / 2 + rng.normal(0, 10)
+            fy = C.FIRST_LINE_TOP_PX + line * C.LINE_PITCH_PX + C.LINE_PITCH_PX / 2 + y_offset + rng.normal(0, BLUR["fix_sd"])
         n = max(1, round(dur * 1000 / SAMPLE_US))
         em_idx += 1
         for _ in range(n):
@@ -218,7 +227,8 @@ def make_day(rng, pid, pnum, day, person, mode):
         bad = rng.random() < 0.03
         text_start = qpc
         ev(f"TEXT_{n}_START", t["trial_id"], "text", "start")
-        rows, em_idx = tobii_samples(rng, fixations, text_start, rec_name, rec_t0, y_offset, bad, em_idx)
+        trial_offset = y_offset + rng.normal(0, BLUR["trial_sd"])  # 試行ごとのドリフト（--blur で大きくなる）
+        rows, em_idx = tobii_samples(rng, fixations, text_start, rec_name, rec_t0, trial_offset, bad, em_idx)
         tobii_rows.setdefault(rec_name, []).extend(r for r in rows if r[2] < text_start + read_ms * 1000)
         for remaining in (20, 5):
             if read_ms >= (READING_TIME_LIMIT_SEC - remaining) * 1000:
@@ -344,7 +354,11 @@ def main():
     ap.add_argument("--mode", choices=["random", "signal"], required=True)
     ap.add_argument("--participants", type=int, default=15)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--blur", action="store_true",
+                    help="縦方向の精度が低い参加者（P005など）を再現する: 試行ごとに視線全体が上下にずれ、注視ごとの誤差も大きい")
     args = ap.parse_args()
+    if args.blur:
+        BLUR.update(trial_sd=40, fix_sd=12)
 
     if C.RESULTS_DIR.exists():
         shutil.rmtree(C.RESULTS_DIR)
