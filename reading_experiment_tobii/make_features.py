@@ -13,13 +13,11 @@ results/features に出力する。1日目と2日目、複数の参加者をま�
 改修点（元のプログラムからの変更）
   - 状態ラベル state_label を「参加者×日ごとの問題前自信度の平均」を閾値にする方式に変更。
     元の固定閾値（4以上/2以下、3は other）のラベルは state_label_fixed として残す。
+    比較用に state_label_fixed13（4・5 が高い、1〜3 が低い）と
+    state_label_hybrid（1・2 は低い、4・5 は高い、3 だけ参加者×日の平均で決める）も出力する。
   - 読書画面に「行」に関する特徴量を追加（注視した行の割合、最後の行まで読んだか、
     読み返しの割合、最後の行に着くまでの時間の割合、本文の外への注視の割合など）。
   - 参加者×日×難易度ごとの z 得点（zc_）を追加。
-  - 行の位置（1行目の上端）を、録画区間全体ではなく試行ごとに、同じ区間の前後の試行の
-    注視から推定するように変更。キャリブレーションの違いや区間内のドリフトを補正する。
-    推定が近くの試行と半行以上食い違う試行は text_line_align_ok = 0 とし、
-    その試行の行番号を使う特徴量は空欄にする。
 """
 import argparse
 import csv
@@ -50,9 +48,7 @@ FIRST_LINE_MIN_SHARE = 0.25               # 最も注視の多い行の25%以上
 # 相対的な動きによる行の判定（行番号を使わないので、視線全体のずれやドリフトの影響を受けない）
 REL_LINE_UP_PX = 0.75 * LINE_PITCH_PX     # 1つ前の注視からこれ以上「上」に動いたら、前の行に戻ったとみなす（45px）
 RETURN_SWEEP_MIN_DX = 600                 # これ以上「左」に動き、上には動いていなければ、改行（次の行の頭へ）とみなす
-LINE_WINDOW_TRIALS = 4                    # 行の位置の推定に使う前後の試行数（ドリフトに追従するため）
-MIN_FIXATIONS_FOR_ALIGN = 10              # 本文上の注視がこれ未満の試行は、行の位置合わせを確かめられないので不良扱い
-NOISE_WARN_PX = 25                       # 行内の注視間の縦方向のばらつき（MAD）がこれ以上なら注意を表示
+NOISE_WARN_PX = 25                        # 行内の注視間の縦方向のばらつき（MAD）がこれ以上なら注意を表示
 # 参加者×日ごと（z_）と参加者×日×難易度ごと（zc_）に標準化（z得点）する列。
 # 瞳孔径などは人や日によって基準値が違うため。難易度ごとの標準化は、
 # 「難しい文章ほどゆっくり読む」といった難易度の影響を取り除くため。
@@ -92,6 +88,32 @@ def classify(trial, threshold):
     if correct:
         return "appropriate_understanding" if high else "low_confidence_correct"
     return "overconfidence" if high else "non_understanding"
+
+
+def label_from_high(high, correct):
+    if correct:
+        return "appropriate_understanding" if high else "low_confidence_correct"
+    return "overconfidence" if high else "non_understanding"
+
+
+def classify_fixed13(trial):
+    """固定閾値: 4・5 が高い、1〜3 が低い。"""
+    confidence, correct = check_trial(trial)
+    return label_from_high(confidence >= 4, correct)
+
+
+def classify_hybrid(trial, threshold):
+    """1・2 は低い、4・5 は高いに固定し、3（どちらともいえない）だけ参加者×日の平均で決める。
+
+    3 は、その日の平均より「小さい」なら高い（その人にとっては自信がある側）、平均以上なら低い。
+    threshold が None（その日の自信度がすべて同じ値）のときは、3 を低いとみなす。
+    """
+    confidence, correct = check_trial(trial)
+    if confidence == 3:
+        high = threshold is not None and 3 > threshold
+    else:
+        high = confidence >= 4
+    return label_from_high(high, correct)
 
 
 def classify_fixed(trial):
@@ -253,11 +275,6 @@ def metrics(samples, trial, window, hz, threshold):
 #   1. 行の高さは LINE_PITCH_PX で固定なので、注視点の y は60pxごとに山ができる。
 #      録画区間（＝キャリブレーション）ごとに、その周期の位相から行の境界を求める。
 #   2. どの行が1行目かは、「各試行の最初の注視はほぼ1行目」という性質から決める。
-LINE_NUMBER_FEATURES = ("text_line_regressions_per_line", "text_line_coverage",
-                        "text_reached_last_line", "text_reread_fixation_ratio", "text_first_pass_ratio",
-                        "text_off_text_fixation_ratio")
-
-
 def text_x_range(trial):
     center = float(trial["screen_width"]) / 2
     return center - TEXT_WIDTH_PX / 2 - TEXT_MARGIN_PX, center + TEXT_WIDTH_PX / 2 + TEXT_MARGIN_PX
@@ -274,56 +291,28 @@ def line_phase(ys):
     return (center - LINE_PITCH_PX / 2) % LINE_PITCH_PX
 
 
-def estimate_lines(ys):
-    """y 座標の集まりから、行の境界の位相と1行目の番号を推定する。"""
-    phase = line_phase(ys)
-    # 1行目 = 注視が多く集まっている行のうち一番上の行。
-    # （文章画面に切り替わった直後は、視線が前の画面のボタンの位置に残っていることがあるので、
-    #   「各試行の最初の注視」は1行目の手がかりにならない）
-    bins = Counter(math.floor((y - phase) / LINE_PITCH_PX) for y in ys)
-    busiest = max(bins.values()) if bins else 0
-    dense = [b for b, n in bins.items() if n >= FIRST_LINE_MIN_SHARE * busiest]
-    return phase, (min(dense) if dense else None)
-
-
 def add_line_features(trial_rows, text_fixations):
-    """1日分の試行に、行に関する特徴量を追加する。
-
-    行の位置は試行ごとに推定する。推定には、同じ録画区間の前後 LINE_WINDOW_TRIALS 試行
-    （自分を含め最大 2×LINE_WINDOW_TRIALS+1 試行）の注視を使う。
-      - 録画区間（キャリブレーション）が変わると視線全体の位置が変わるので、区間はまたがない。
-      - 区間の中でも視線の位置がだんだんずれていく（ドリフト）ので、区間全体ではなく
-        近くの試行だけを使い、ずれに追従する。
-    """
+    """1日分の試行に、行に関する特徴量を追加する（録画区間ごとに行の境界を推定）。"""
     by_segment = defaultdict(list)
     for row in trial_rows:
         by_segment[row["recording_segment"]].append(row)
     for rows in by_segment.values():
-        rows.sort(key=lambda r: int(r["presentation_order"]))
-        ys_by_trial = []
+        ys = []
         for row in rows:
             lo, hi = text_x_range(row)
-            ys_by_trial.append([f["y"] for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi])
-        for i, row in enumerate(rows):
-            near = range(max(0, i - LINE_WINDOW_TRIALS), min(len(rows), i + LINE_WINDOW_TRIALS + 1))
-            phase, first_bin = estimate_lines([y for j in near for y in ys_by_trial[j]])
+            ys += [f["y"] for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
+        phase = line_phase(ys)
+        # 1行目 = 注視が多く集まっている行のうち一番上の行。
+        # （文章画面に切り替わった直後は、視線が前の画面のボタンの位置に残っていることがあるので、
+        #   「各試行の最初の注視」は1行目の手がかりにならない）
+        bins = Counter(math.floor((y - phase) / LINE_PITCH_PX) for y in ys)
+        busiest = max(bins.values()) if bins else 0
+        dense = [b for b, n in bins.items() if n >= FIRST_LINE_MIN_SHARE * busiest]
+        first_bin = min(dense) if dense else None
+        for row in rows:
             feats = line_features(row, text_fixations[row["trial_id"]], phase, first_bin)
             row["_dy_forward"] = feats.pop("_dy_forward")
             row.update(feats)
-        # その試行の注視だけで推定した1行目が、前後の試行を使った推定と半行以上食い違えば
-        # 「位置合わせ不良」にする（その試行だけ視線が大きく外れていた、など）。
-        for row, ys in zip(rows, ys_by_trial):
-            top = row["text_line_top_px"]
-            if top is None or len(ys) < MIN_FIXATIONS_FOR_ALIGN:
-                row["text_line_align_ok"] = 0
-                continue
-            own_phase, own_bin = estimate_lines(ys)
-            own_top = None if own_bin is None else own_phase + own_bin * LINE_PITCH_PX
-            row["text_line_align_ok"] = int(own_top is not None and abs(own_top - top) < LINE_PITCH_PX / 2)
-        # 位置合わせに失敗した試行の、行番号を使う特徴量は空欄にする（誤った値を残さない）。
-        for row in rows:
-            if not row["text_line_align_ok"]:
-                row.update(dict.fromkeys(LINE_NUMBER_FEATURES))
 
 
 def relative_line_features(trial, fixations, n_lines):
@@ -372,7 +361,9 @@ def line_features(trial, fixations, phase, first_bin):
         **relative_line_features(trial, fixations, n_lines),
     }
     # 以下は行番号（1行目の位置の推定）を使う特徴量。縦方向の精度が低い参加者では信用できない
-    names = LINE_NUMBER_FEATURES
+    names = ("text_line_regressions_per_line", "text_line_coverage",
+             "text_reached_last_line", "text_reread_fixation_ratio", "text_first_pass_ratio",
+             "text_off_text_fixation_ratio")
     if not fixations or first_bin is None:
         return {**out, **dict.fromkeys(names)}
     lo, hi = text_x_range(trial)
@@ -450,6 +441,8 @@ def read_phases(session, hz, threshold):
                     **trial,
                     "state_label": classify(trial, conf_threshold),
                     "state_label_fixed": classify_fixed(trial),
+                    "state_label_fixed13": classify_fixed13(trial),
+                    "state_label_hybrid": classify_hybrid(trial, conf_threshold),
                     "confidence_threshold": conf_threshold,
                     "text_timeout": int(trial["trial_id"] in timeouts),
                     "text_sync_method": window["sync_method"],
@@ -515,18 +508,11 @@ def run(args):
             print(f"  行内の注視間の縦方向のばらつき（MAD）: {noise:.1f} px")
             if noise >= NOISE_WARN_PX:
                 print("  ！注意: 縦方向のばらつきが大きく、前の行に戻った回数（rel_）に誤検出が増えている可能性があります。")
-        # 1行目の位置は試行ごとに推定しているので、区間の間や区間の中でずれていても補正される。
-        # ここでは区間ごとのずれの大きさ（ドリフト）と、位置合わせに失敗した試行の数を表示する。
-        segments = defaultdict(list)
-        for r in trial_rows:
-            if r["text_line_top_px"] is not None:
-                segments[r["recording_segment"]].append(r["text_line_top_px"])
-        summary = ", ".join(f"区間{s}: {min(v):.0f}〜{max(v):.0f}" for s, v in sorted(segments.items(), key=lambda kv: int(kv[0])))
-        print(f"  推定した1行目の上端 [px]（試行ごと、区間内の範囲）: {summary}")
-        bad = sum(not r["text_line_align_ok"] for r in trial_rows)
-        if bad:
-            print(f"  ！注意: 1行目の位置をうまく推定できなかった試行が {bad} 件あります"
-                  "（text_line_align_ok = 0）。その試行の行番号の特徴量は使わないでください。")
+        tops = sorted({round(r["text_line_top_px"], 1) for r in trial_rows if r["text_line_top_px"] is not None})
+        print(f"  推定した1行目の上端 [px]（録画区間ごと）: {tops}")
+        if tops and max(tops) - min(tops) >= LINE_PITCH_PX / 2:
+            print("  ！注意: 録画区間の間で1行目の位置が半行以上ずれています。行番号を使う特徴量"
+                  "（line_coverage など）は信用できません。rel_ の特徴量は影響を受けません。")
         phases.extend(phase_rows)
         trials.extend(trial_rows)
     add_z_scores(trials, "z_", KEY[:2])
@@ -546,11 +532,15 @@ def run(args):
 
     labels = Counter(t["state_label"] for t in trials)
     fixed = Counter(t["state_label_fixed"] for t in trials)
+    fixed13 = Counter(t["state_label_fixed13"] for t in trials)
+    hybrid = Counter(t["state_label_hybrid"] for t in trials)
     print(f"解析完了: {len(seen)}日分 / {len(trials)}試行 / {len(phases)}画面 / {args.out.resolve()}")
     print("  読書画面の quality ok:", sum(t["text_quality_flag"] == "ok" for t in trials),
           "/ 時間切れ:", sum(t["text_timeout"] for t in trials))
     print("  状態ラベル（平均基準）:", ", ".join(f"{name} {labels[name]}" for name in LABELS))
-    print("  状態ラベル（固定閾値）:", ", ".join(f"{name} {fixed[name]}" for name in LABELS))
+    print("  状態ラベル（固定閾値・3除外）:", ", ".join(f"{name} {fixed[name]}" for name in LABELS))
+    print("  状態ラベル（固定閾値・3は低い）:", ", ".join(f"{name} {fixed13[name]}" for name in LABELS[:4]))
+    print("  状態ラベル（3だけ平均基準）:", ", ".join(f"{name} {hybrid[name]}" for name in LABELS[:4]))
 
 
 def discover_sessions(root):

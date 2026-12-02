@@ -146,6 +146,8 @@ class Experiment:
 
         self.confidence = tk.IntVar()
 
+        self.prior_knowledge = tk.IntVar(value=-1)
+
         # 画面サイズも保存しておく
 
         self.screen_width = root.winfo_screenwidth()
@@ -610,7 +612,8 @@ class Experiment:
                 "session_day",
                 "stimulus_set",
                 "presentation_order",
-                "recording_segment"
+                "recording_segment",
+                "prior_knowledge"
 
             ])
 
@@ -1363,6 +1366,8 @@ class Experiment:
 
         self.confidence.set(0)
 
+        self.prior_knowledge.set(-1)
+
         # =========================
 
         # 理解度アンケート
@@ -1495,6 +1500,35 @@ class Experiment:
 
             ).pack(side="left", padx=8)
 
+        # =========================
+        # 事前知識の確認（1=知っていた, 0=知らなかった, 未選択=-1）
+        # =========================
+        tk.Label(
+            self.frame,
+            text="この文章の内容を、読む前から知っていましたか？",
+            font=("Meiryo", 14)
+        ).pack(pady=(30, 5))
+
+        tk.Label(
+            self.frame,
+            text="（似た内容を以前に読んだり習ったりしていた場合は「知っていた」を選んでください）",
+            font=("Meiryo", 11)
+        ).pack(pady=(0, 10))
+
+        prior_frame = tk.Frame(self.frame)
+        prior_frame.pack(pady=5)
+
+        for value, label in [(0, "知らなかった"), (1, "知っていた")]:
+            tk.Radiobutton(
+                prior_frame,
+                text=label,
+                variable=self.prior_knowledge,
+                value=value,
+                font=("Meiryo", 12),
+                indicatoron=True,
+                width=14
+            ).pack(side="left", padx=20)
+
         tk.Button(
 
             self.frame,
@@ -1505,7 +1539,7 @@ class Experiment:
 
             command=self.save_and_next
 
-        ).pack(pady=35)
+        ).pack(pady=25)
 
     def save_and_next(self):
 
@@ -1518,6 +1552,12 @@ class Experiment:
         if self.confidence.get() == 0:
 
             messagebox.showwarning("警告", "自信度を選択してください")
+
+            return
+
+        if self.prior_knowledge.get() not in (0, 1):
+
+            messagebox.showwarning("警告", "文章の内容を前から知っていたかを選択してください")
 
             return
 
@@ -1647,7 +1687,8 @@ class Experiment:
                 self.session_day,
                 "" if self.is_practice else self.session_set,
                 trial_no,
-                "" if self.is_practice else self.recording_segment
+                "" if self.is_practice else self.recording_segment,
+                self.prior_knowledge.get()
 
             ])
 

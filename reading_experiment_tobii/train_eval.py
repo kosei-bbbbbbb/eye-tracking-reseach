@@ -6,13 +6,16 @@
     python train_eval.py --features dummy/results/features/trial_features.csv --out dummy/results/model
 
 出力（--out、初期値は results/model）:
-    cv_summary.csv            モデルごとのマクロF1・バランス精度（参加者ごとの平均±SD）とクラス別F1
+    cv_summary.csv            モデルごとのマクロF1・バランス精度（参加者ごとの平均±SD）、
+                              全参加者まとめのマクロF1（macro_f1_pooled）とクラス別F1
+                              ※参加者ごとのマクロF1は、その参加者に実際にあるクラスだけで計算する
     cv_per_participant.csv    参加者ごとの成績
     confusion_<モデル名>.png  混同行列（全参加者分をまとめたもの）
     feature_importance.png    並べ替え重要度（ランダムフォレスト、テスト参加者で計算）
     permutation_test.png      並べ替え検定（--permutations を指定したとき）
 """
 import argparse
+import warnings
 from pathlib import Path
 
 import matplotlib
@@ -35,7 +38,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # ===== 設定 =====
 FEATURES_CSV = SCRIPT_DIR / "results" / "features" / "trial_features.csv"
 OUT_DIR = SCRIPT_DIR / "results" / "model"
-LABEL_COLUMN = "state_label"          # 固定閾値のラベルで比べるなら "state_label_fixed"，平均なら"state_label"
+LABEL_COLUMN = "state_label_hybrid"          # 固定閾値のラベルで比べるなら "state_label_fixed"，平均なら"state_label"，3だけ平均state_label_hybrid
 LABEL_NAMES = {                       # 図や表で使う日本語名（この3クラスを分類する）
     "appropriate_understanding": "適正",
     "overconfidence": "過信",
@@ -61,7 +64,7 @@ FEATURES = [
 # 使う場合は全員の line_top_px が安定していることを確認してから FEATURES に戻すこと:
 #   text_line_regressions_per_line, text_line_coverage, text_reread_fixation_ratio,
 #   text_first_pass_ratio, text_off_text_fixation_ratio, text_reached_last_line
-RAW_FEATURES = ["text_timeout"]  # 0/1 なので標準化しないで使う
+RAW_FEATURES = []  # 0/1 なので標準化しないで使う
 EXCLUDE_TIMEOUT = False   # True にすると45秒の時間切れ試行を除外
 # 除外のルール: 視線の品質OKの読書画面がこの数未満の「参加者×日」は、その日をまるごと分析から外す。
 # （120試行の半分。ルールは結果を見る前に決め、全員に同じように当てはめること）
@@ -69,6 +72,8 @@ MIN_OK_TRIALS_PER_DAY = 60
 # ルールとは別に、記録上の理由で外す参加者×日（例: [("P010", 2)]）。理由は卒論とメモに残すこと
 EXCLUDE_SESSIONS = []
 RANDOM_STATE = 0
+# 参加者にないクラスを予測したときの警告。上のマクロF1の計算で正しく扱っているので表示しない。
+warnings.filterwarnings("ignore", message="y_pred contains classes not in y_true")
 
 
 def setup_japanese_font():
@@ -148,9 +153,20 @@ def cv_predict(model, X, y, groups):
     return pred
 
 
+def macro_f1_present(y_true, y_pred, labels):
+    """その参加者に実際にあるクラスだけでマクロF1を計算する。
+
+    labels をそのまま渡すと、その参加者に1件も無いクラス（例: 未理解が0件の人）が
+    F1 = 0 として平均に入り、モデルの良し悪しと関係なく成績が下がる。
+    無いクラスを予測した分は、実際にあるクラスの再現率の低下として反映される。
+    """
+    present = [l for l in labels if l in set(y_true)]
+    return f1_score(y_true, y_pred, labels=present, average="macro", zero_division=0)
+
+
 def mean_macro_f1(y, pred, groups, labels):
-    return float(np.mean([f1_score(y[groups == g], pred[groups == g], labels=labels,
-                                   average="macro", zero_division=0) for g in np.unique(groups)]))
+    return float(np.mean([macro_f1_present(y[groups == g], pred[groups == g], labels)
+                          for g in np.unique(groups)]))
 
 
 def permutation_test(df, X, y, groups, labels, n_perm, model_name, out):
@@ -243,7 +259,8 @@ def main():
             model.fit(Xm.iloc[train], y[train])
             pred[test] = model.predict(Xm.iloc[test])
             per_part.append({"model": name, "participant_id": groups[test[0]], "n": len(test),
-                             "macro_f1": f1_score(y[test], pred[test], labels=labels, average="macro", zero_division=0),
+                             "macro_f1": macro_f1_present(y[test], pred[test], labels),
+                             "classes_present": len(set(y[test])),
                              "balanced_acc": balanced_accuracy_score(y[test], pred[test])})
             if name == "ランダムフォレスト":
                 imp = permutation_importance(model, Xm.iloc[test], y[test], scoring="f1_macro",
@@ -253,6 +270,8 @@ def main():
         per_class = f1_score(y, pred, labels=labels, average=None, zero_division=0)
         summary.append({"model": name,
                         "macro_f1_mean": pp["macro_f1"].mean(), "macro_f1_sd": pp["macro_f1"].std(),
+                        # 全参加者の予測をまとめて1回計算したマクロF1（参加者ごとの件数の偏りに強い）
+                        "macro_f1_pooled": f1_score(y, pred, labels=labels, average="macro", zero_division=0),
                         "balanced_acc_mean": pp["balanced_acc"].mean(), "balanced_acc_sd": pp["balanced_acc"].std(),
                         **{f"f1_{l}": v for l, v in zip(labels, per_class)}})
         plot_confusion(y, pred, labels, name, args.out)
@@ -264,7 +283,8 @@ def main():
 
     print("=== 参加者単位の交差検証の結果（平均 ± SD） ===")
     for _, r in summary.iterrows():
-        print(f"{r['model']:<20} マクロF1 {r['macro_f1_mean']:.3f} ± {r['macro_f1_sd']:.3f}   "
+        print(f"{r['model']:<20} マクロF1 {r['macro_f1_mean']:.3f} ± {r['macro_f1_sd']:.3f}"
+              f"（全体 {r['macro_f1_pooled']:.3f}）   "
               f"バランス精度 {r['balanced_acc_mean']:.3f} ± {r['balanced_acc_sd']:.3f}   "
               + "  ".join(f"F1[{l}] {r[f'f1_{l}']:.2f}" for l in labels))
     print(f"\n（3クラスのチャンスレベル: バランス精度 ≈ {1 / len(labels):.3f}）")
