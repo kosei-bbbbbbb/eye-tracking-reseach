@@ -2,9 +2,10 @@
 実験プログラムの読書画面と同じレイアウトを作り、本文の位置を画面座標[px]で測る。
 
 使い方（実験と同じPC・同じモニター・同じ表示倍率で実行すること）:
-    python measure_text_layout.py  day1の120問.csv  [day2の120問.csv ...]
+    実行ボタン（引数なし）で動かすと、問題CSVを選ぶ画面が出る（Ctrlで複数選択できる）。
+    コマンドで指定する場合: python measure_text_layout.py day1の120問.csv day2の120問.csv
 
-出力: text_layout.csv（1行 = 1文章）
+出力: このスクリプトと同じフォルダの text_layout.csv（1行 = 1文章）
     id                 問題ID
     first_char_x       1文字目の左端（画面座標）
     first_line_top     1行目の上端（画面座標）
@@ -79,7 +80,9 @@ def measure(text, root, raw):
         bbox = text.bbox(idx)           # 行の1文字目の箱
         tops.append(oy + info[1])
         starts.append(ox + (bbox[0] if bbox else info[0]))
-        nxt = text.index(f"{idx} +1 display lines linestart")
+        # 本文は改行を除いた1つの論理行なので、「次の表示行の先頭」は display linestart で取る
+        # （linestart だと論理行の先頭＝1文字目に戻ってしまう）
+        nxt = text.index(f"{idx} +1 display lines display linestart")
         if text.compare(nxt, "<=", idx) or text.compare(nxt, ">=", "end - 1 char"):
             break
         idx = nxt
@@ -121,7 +124,7 @@ def main(paths):
                 })
     root.destroy()
 
-    out = Path("text_layout.csv")
+    out = Path(__file__).resolve().parent / "text_layout.csv"
     with out.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
@@ -139,7 +142,20 @@ def main(paths):
         print("！1画面に収まっていない文章があります（overflow=1）")
 
 
+def choose_csvs():
+    """引数が無いときは、問題CSVを選ぶ画面を出す。"""
+    from tkinter import filedialog
+    picker = tk.Tk()
+    picker.withdraw()
+    paths = filedialog.askopenfilenames(
+        parent=picker, title="問題CSVを選択（day1・day2・練習用など、Ctrlで複数選択）",
+        filetypes=[("CSVファイル", "*.csv"), ("すべてのファイル", "*.*")])
+    picker.destroy()
+    return list(paths)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("使い方: python measure_text_layout.py 問題CSV [問題CSV ...]")
-    main(sys.argv[1:])
+    paths = sys.argv[1:] or choose_csvs()
+    if not paths:
+        sys.exit("問題CSVが選ばれなかったので終了します。")
+    main(paths)
