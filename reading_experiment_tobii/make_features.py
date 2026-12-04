@@ -18,6 +18,10 @@ results/features に出力する。1日目と2日目、複数の参加者をま�
   - 読書画面に「行」に関する特徴量を追加（注視した行の割合、最後の行まで読んだか、
     読み返しの割合、最後の行に着くまでの時間の割合、本文の外への注視の割合など）。
   - 参加者×日×難易度ごとの z 得点（zc_）を追加。
+  - ドリフト補正: text_layout.csv（measure_text_layout.py で測った本文の位置）があれば、
+    画面ごとに視線の上下のずれを推定して補正し、実際のレイアウトに合わせて行番号を決める。
+    無ければ従来の方法（録画区間ごとに行の位置を推定）で計算する。
+  - EXCLUDED_DAYS に書いた日（キャリブレーション不良など）は自動探索から除外する。
 """
 import argparse
 import csv
@@ -49,6 +53,14 @@ FIRST_LINE_MIN_SHARE = 0.25               # 最も注視の多い行の25%以上
 REL_LINE_UP_PX = 0.75 * LINE_PITCH_PX     # 1つ前の注視からこれ以上「上」に動いたら、前の行に戻ったとみなす（45px）
 RETURN_SWEEP_MIN_DX = 600                 # これ以上「左」に動き、上には動いていなければ、改行（次の行の頭へ）とみなす
 NOISE_WARN_PX = 25                        # 行内の注視間の縦方向のばらつき（MAD）がこれ以上なら注意を表示
+# ドリフト補正（measure_text_layout.py で測った本文の位置を使い、画面ごとに視線の上下のずれを補正する）
+TEXT_LAYOUT_PATH = SCRIPT_DIR / "text_layout.csv"   # 無ければ従来の方法（録画区間ごとに行の位置を推定）に戻る
+TEXT_PADDING_PX = 17                      # 本文欄の枠線＋内側の余白（1文字目の左端から本文欄の端まで）
+DRIFT_MAX_SHIFT_LINES = 2.5               # 視線のずれを探す範囲（行数）
+DRIFT_MIN_FIXATIONS = 8                   # ずれの推定に必要な本文内の注視の数
+DRIFT_MIN_HIT_RATE = 0.5                  # 補正後に行の中心から1/4行以内に入った注視の割合がこれ未満なら要確認
+# 解析から除外する日（参加者ID, 日フォルダ名）: 理由。--session で直接指定した場合は除外しない
+EXCLUDED_DAYS = {("P003", "day1"): "キャリブレーション不良"}
 # 参加者×日ごと（z_）と参加者×日×難易度ごと（zc_）に標準化（z得点）する列。
 # 瞳孔径などは人や日によって基準値が違うため。難易度ごとの標準化は、
 # 「難しい文章ほどゆっくり読む」といった難易度の影響を取り除くため。
@@ -291,28 +303,193 @@ def line_phase(ys):
     return (center - LINE_PITCH_PX / 2) % LINE_PITCH_PX
 
 
-def add_line_features(trial_rows, text_fixations):
-    """1日分の試行に、行に関する特徴量を追加する（録画区間ごとに行の境界を推定）。"""
+def add_line_features(trial_rows, text_fixations, layouts=None):
+    """1日分の試行に、行に関する特徴量を追加する。
+
+    text_layout.csv があれば、画面ごとに視線の上下のずれを補正して行番号を決める（ドリフト補正）。
+    無ければ従来どおり、録画区間ごとに行の境界を推定する。
+    """
     by_segment = defaultdict(list)
     for row in trial_rows:
         by_segment[row["recording_segment"]].append(row)
     for rows in by_segment.values():
-        ys = []
-        for row in rows:
-            lo, hi = text_x_range(row)
-            ys += [f["y"] for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
-        phase = line_phase(ys)
-        # 1行目 = 注視が多く集まっている行のうち一番上の行。
-        # （文章画面に切り替わった直後は、視線が前の画面のボタンの位置に残っていることがあるので、
-        #   「各試行の最初の注視」は1行目の手がかりにならない）
-        bins = Counter(math.floor((y - phase) / LINE_PITCH_PX) for y in ys)
-        busiest = max(bins.values()) if bins else 0
-        dense = [b for b, n in bins.items() if n >= FIRST_LINE_MIN_SHARE * busiest]
-        first_bin = min(dense) if dense else None
-        for row in rows:
-            feats = line_features(row, text_fixations[row["trial_id"]], phase, first_bin)
-            row["_dy_forward"] = feats.pop("_dy_forward")
-            row.update(feats)
+        if layouts is not None and all(r["trial_id"] in layouts for r in rows):
+            add_line_features_layout(rows, text_fixations, layouts)
+        else:
+            if layouts is not None:
+                missing = sorted(r["trial_id"] for r in rows if r["trial_id"] not in layouts)
+                print(f"  ！注意: text_layout.csv に無い問題ID（{', '.join(missing[:5])} など）があるため、"
+                      "この録画区間は従来の方法で行を推定します。")
+            add_line_features_phase(rows, text_fixations)
+
+
+def add_line_features_phase(rows, text_fixations):
+    """従来の方法: 録画区間ごとに、y 座標の60px周期の位相から行の境界を推定する。"""
+    ys = []
+    for row in rows:
+        lo, hi = text_x_range(row)
+        ys += [f["y"] for f in text_fixations[row["trial_id"]] if lo <= f["x"] <= hi]
+    phase = line_phase(ys)
+    # 1行目 = 注視が多く集まっている行のうち一番上の行。
+    # （文章画面に切り替わった直後は、視線が前の画面のボタンの位置に残っていることがあるので、
+    #   「各試行の最初の注視」は1行目の手がかりにならない）
+    bins = Counter(math.floor((y - phase) / LINE_PITCH_PX) for y in ys)
+    busiest = max(bins.values()) if bins else 0
+    dense = [b for b, n in bins.items() if n >= FIRST_LINE_MIN_SHARE * busiest]
+    first_bin = min(dense) if dense else None
+    for row in rows:
+        n_lines = max(1, math.ceil(float(row["length"]) / CHARS_PER_LINE))
+        lo, hi = text_x_range(row)
+        if first_bin is None:
+            line_of, line_top = None, None
+        else:
+            line_of = lambda f, p=phase, b=first_bin: math.floor((f["y"] - p) / LINE_PITCH_PX) - b
+            line_top = phase + first_bin * LINE_PITCH_PX
+        # 行数は推定なので1行の余裕を持たせる（max_line=n_lines）
+        feats = line_features(row, text_fixations[row["trial_id"]], line_of, n_lines, lo, hi,
+                              line_top, max_line=n_lines)
+        feats["text_line_method"] = "phase"
+        row["_dy_forward"] = feats.pop("_dy_forward")
+        row.update(feats)
+
+
+# ===== ドリフト補正 =====
+# 本文の位置（1行目の上端・行の間隔・行数）は text_layout.csv で分かっているので固定し、
+# 視線の方を画面ごとに上下へずらして、注視が行の中心に一番よく重なるずらし量を探す。
+# 本文の外（1行目より上・最終行より下）に出る注視には罰則を与えるので、
+# 1行目と最終行の両方に注視があれば「1行まるごとずれた位置」と取り違えない。
+def load_text_layout(path):
+    """measure_text_layout.py の出力（text_layout.csv）を問題IDごとの辞書にする。無ければ None。"""
+    if path is None or not Path(path).is_file():
+        return None
+    layouts = {}
+    for row in csv_rows(Path(path)):
+        layouts[row["id"].strip()] = {
+            "first_char_x": float(row["first_char_x"]),
+            "first_line_top": float(row["first_line_top"]),
+            "line_pitch": float(row["line_pitch"] or LINE_PITCH_PX),   # 1行だけの文章は空欄
+            "glyph_height": float(row["glyph_height"]),
+            "n_lines": int(row["n_lines"]),
+        }
+    return layouts
+
+
+def layout_geometry(layout):
+    """(1行目の中心, 行の間隔, 行数, 本文の左端, 本文の右端) を返す。"""
+    pitch = layout["line_pitch"]
+    # 1行のうち文字が描かれるのは上の glyph_height だけなので、その中心を行の中心とする
+    center0 = layout["first_line_top"] + layout["glyph_height"] / 2
+    lo = layout["first_char_x"] - TEXT_MARGIN_PX
+    hi = layout["first_char_x"] + TEXT_WIDTH_PX - 2 * TEXT_PADDING_PX + TEXT_MARGIN_PX
+    return center0, pitch, layout["n_lines"], lo, hi
+
+
+def drift_loss(ys, shift, center0, pitch, n_lines):
+    """ずらし量 shift のときの、注視と一番近い行の中心との距離の平均（本文の外は罰則つき）。"""
+    total = 0.0
+    for y in ys:
+        yc = y - shift
+        k = round((yc - center0) / pitch)
+        inside = 0 <= k < n_lines
+        k = min(max(k, 0), n_lines - 1)
+        d = abs(yc - (center0 + k * pitch))
+        if not inside:
+            d = max(d, pitch)
+        total += min(d, 2 * pitch)       # 極端な外れ値の影響は頭打ちにする
+    return total / len(ys)
+
+
+def fit_drift(ys, center0, pitch, n_lines, around=0.0, half_range=None):
+    """視線の上下のずれ dy（補正後の y = y - dy）を1px刻みで探す。
+
+    返り値: (dy, hit_rate, ambiguous)
+      hit_rate  補正後に行の中心から1/4行以内に入った注視の割合
+      ambiguous 1行目か最終行に注視がない（1行ずれた位置と区別できない）
+    """
+    if half_range is None:
+        half_range = DRIFT_MAX_SHIFT_LINES * pitch
+    steps = int(half_range)
+    best = None
+    for i in range(-steps, steps + 1):
+        key = (round(drift_loss(ys, around + i, center0, pitch, n_lines), 9), abs(i))
+        if best is None or key < best[0]:
+            best = (key, around + i)    # 同じくらい良ければ around に近い方
+    dy = best[1]
+    lines = [(y, round((y - dy - center0) / pitch)) for y in ys]
+    inside = [(y, k) for y, k in lines if 0 <= k < n_lines]
+    hit = sum(abs(y - dy - (center0 + k * pitch)) <= pitch / 4 for y, k in inside) / len(ys)
+    seen = {k for _, k in inside}
+    return dy, hit, not (0 in seen and n_lines - 1 in seen)
+
+
+def add_line_features_layout(rows, text_fixations, layouts):
+    """ドリフト補正: 画面ごとに視線のずれを推定し、実際のレイアウトで行番号を決める。"""
+    fits = {}
+    for row in rows:
+        tid = row["trial_id"]
+        center0, pitch, n_lines, lo, hi = layout_geometry(layouts[tid])
+        ys = [f["y"] for f in text_fixations[tid] if lo <= f["x"] <= hi]
+        fits[tid] = fit_drift(ys, center0, pitch, n_lines) if len(ys) >= DRIFT_MIN_FIXATIONS else None
+    # 1行目と最終行の両方に注視があり、当てはまりも良い画面のずれの中央値を、この録画区間の基準にする
+    good = sorted(f[0] for f in fits.values()
+                  if f is not None and not f[2] and f[1] >= DRIFT_MIN_HIT_RATE)
+    ref = good[len(good) // 2] if good else None
+
+    for row in rows:
+        tid = row["trial_id"]
+        fixations = text_fixations[tid]
+        center0, pitch, n_lines, lo, hi = layout_geometry(layouts[tid])
+        fit, reasons, ref_used = fits[tid], [], 0
+        dy = hit = None
+        if fit is None:
+            reasons.append("本文内の注視が少ない")
+        else:
+            dy, hit, ambiguous = fit
+            if ambiguous:
+                if ref is None:
+                    reasons.append("1行目か最終行に注視がなく、同じ録画区間に基準となる画面もない")
+                else:
+                    # 時間切れなどで最終行まで読んでいないと、1行ずれた位置と区別できない。
+                    # 同じ録画区間の他の画面のずれの近く（±半行）に限って探し直す
+                    ys = [f["y"] for f in fixations if lo <= f["x"] <= hi]
+                    dy, hit, _ = fit_drift(ys, center0, pitch, n_lines, around=ref, half_range=pitch / 2)
+                    ref_used = 1
+            if hit < DRIFT_MIN_HIT_RATE:
+                reasons.append("行への当てはまりが悪い")
+        if reasons:
+            line_of = None              # 要確認の画面は、行番号を使う特徴量を欠損値にする
+        else:
+            line_of = lambda f, d=dy, c=center0, p=pitch: round((f["y"] - d - c) / p)
+        line_top = layouts[tid]["first_line_top"] + dy if dy is not None else None
+        feats = line_features(row, fixations, line_of, n_lines, lo, hi, line_top, max_line=n_lines - 1)
+        feats.update({
+            "text_line_method": "layout",
+            "text_drift_dy_px": dy,
+            "text_drift_hit_rate": hit,
+            "text_drift_ref_used": ref_used,
+            "text_drift_check": "・".join(reasons),
+        })
+        row["_dy_forward"] = feats.pop("_dy_forward")
+        row.update(feats)
+
+
+def print_drift_summary(rows):
+    """録画区間ごとの視線のずれと、要確認の画面数を表示する。"""
+    by_segment = defaultdict(list)
+    for r in rows:
+        by_segment[r["recording_segment"]].append(r)
+    for seg in sorted(by_segment, key=lambda s: (len(str(s)), str(s))):
+        rs = by_segment[seg]
+        dys = sorted(r["text_drift_dy_px"] for r in rs if r["text_drift_dy_px"] is not None)
+        checks = sum(bool(r["text_drift_check"]) for r in rs)
+        refs = sum(r["text_drift_ref_used"] for r in rs)
+        shift = (f"中央値 {dys[len(dys) // 2]:+.0f}px（範囲 {dys[0]:+.0f}〜{dys[-1]:+.0f}）"
+                 if dys else "推定できず")
+        print(f"  録画区間{seg}: 視線の上下のずれ {shift} / 要確認 {checks}/{len(rs)}画面"
+              f" / 前後の画面を参考に決定 {refs}画面")
+    checks = sum(bool(r["text_drift_check"]) for r in rows)
+    if checks > 0.2 * len(rows):
+        print(f"  ！注意: 要確認の画面が {checks}/{len(rows)} あります。キャリブレーションを確認してください。")
 
 
 def relative_line_features(trial, fixations, n_lines):
@@ -350,29 +527,33 @@ def relative_line_features(trial, fixations, n_lines):
     return out
 
 
-def line_features(trial, fixations, phase, first_bin):
+def line_features(trial, fixations, line_of, n_lines, lo, hi, line_top, max_line):
+    """行に関する特徴量。
+
+    line_of  注視から行番号（0始まり）を返す関数。None なら行番号を使う特徴量は欠損値にする
+    max_line この番号までの行を本文の行とみなす
+    """
     length = float(trial["length"])
-    n_lines = max(1, math.ceil(length / CHARS_PER_LINE))
     reading = finite(trial.get("reading_time_sec"))
     out = {
         "text_n_lines_est": n_lines,
-        "text_line_top_px": None if first_bin is None else phase + first_bin * LINE_PITCH_PX,
+        "text_line_top_px": line_top,
         "text_time_per_char_ms": reading * 1000 / length if reading is not None and length else None,
         **relative_line_features(trial, fixations, n_lines),
     }
-    # 以下は行番号（1行目の位置の推定）を使う特徴量。縦方向の精度が低い参加者では信用できない
+    # 以下は行番号を使う特徴量。縦方向の精度が低い画面では信用できない
     names = ("text_line_regressions_per_line", "text_line_coverage",
              "text_reached_last_line", "text_reread_fixation_ratio", "text_first_pass_ratio",
              "text_off_text_fixation_ratio")
-    if not fixations or first_bin is None:
+    if not fixations or line_of is None:
         return {**out, **dict.fromkeys(names)}
-    lo, hi = text_x_range(trial)
     lines, dwell = [], []
     for f in fixations:
-        line = math.floor((f["y"] - phase) / LINE_PITCH_PX) - first_bin
-        if lo <= f["x"] <= hi and 0 <= line <= n_lines:  # 行数は推定なので1行の余裕を持たせる
-            lines.append(line)
-            dwell.append(f["dwell"])
+        if lo <= f["x"] <= hi:
+            line = line_of(f)
+            if 0 <= line <= max_line:
+                lines.append(line)
+                dwell.append(f["dwell"])
     if not lines:
         return {**out, **dict.fromkeys(names), "text_off_text_fixation_ratio": 1.0}
     running, reread = -1, 0
@@ -400,7 +581,7 @@ def read_timeouts(session, prefix):
     return {row["trial_id"] for row in csv_rows(events) if TIMEOUT_RE.fullmatch(row["event"])}
 
 
-def read_phases(session, hz, threshold):
+def read_phases(session, hz, threshold, layouts=None):
     prefix = f"{session.parent.parent.name}_{session.name}"
     behavior_path = session / f"{prefix}.csv"
     if not behavior_path.is_file():
@@ -451,7 +632,7 @@ def read_phases(session, hz, threshold):
                 })
         if current is not None or len(observed) != len(trials) * len(PHASES):
             raise ValueError("同期ファイルに未対応の視線行または画面区間があります。")
-    add_line_features(trial_rows, text_fixations)
+    add_line_features(trial_rows, text_fixations, layouts)
     return phase_rows, trial_rows
 
 
@@ -490,12 +671,17 @@ def summarize(trials):
 def run(args):
     if not math.isfinite(args.sample_hz) or args.sample_hz <= 0 or not 0 <= args.min_valid_ratio <= 1:
         raise ValueError("サンプリング周波数は正の値、有効率の閾値は0～1を指定してください。")
+    layouts = load_text_layout(args.text_layout)
+    if layouts is None:
+        print(f"！本文の位置のファイルが無いため、従来の方法で行を推定します: {args.text_layout}")
+    else:
+        print(f"本文の位置: {args.text_layout}（{len(layouts)}文章）を使ってドリフト補正します。")
     phases, trials, seen = [], [], set()
     for session in args.session:
         session = session.resolve()
         print(f"処理中: {session}")
         try:
-            phase_rows, trial_rows = read_phases(session, args.sample_hz, args.min_valid_ratio)
+            phase_rows, trial_rows = read_phases(session, args.sample_hz, args.min_valid_ratio, layouts)
         except (OSError, ValueError, KeyError) as exc:
             raise ValueError(f"{session}: {exc}") from exc
         keys = {identity(row, KEY[:2]) for row in trial_rows}
@@ -508,11 +694,15 @@ def run(args):
             print(f"  行内の注視間の縦方向のばらつき（MAD）: {noise:.1f} px")
             if noise >= NOISE_WARN_PX:
                 print("  ！注意: 縦方向のばらつきが大きく、前の行に戻った回数（rel_）に誤検出が増えている可能性があります。")
-        tops = sorted({round(r["text_line_top_px"], 1) for r in trial_rows if r["text_line_top_px"] is not None})
-        print(f"  推定した1行目の上端 [px]（録画区間ごと）: {tops}")
-        if tops and max(tops) - min(tops) >= LINE_PITCH_PX / 2:
-            print("  ！注意: 録画区間の間で1行目の位置が半行以上ずれています。行番号を使う特徴量"
-                  "（line_coverage など）は信用できません。rel_ の特徴量は影響を受けません。")
+        layout_rows = [r for r in trial_rows if r.get("text_line_method") == "layout"]
+        if layout_rows:
+            print_drift_summary(layout_rows)
+        else:
+            tops = sorted({round(r["text_line_top_px"], 1) for r in trial_rows if r["text_line_top_px"] is not None})
+            print(f"  推定した1行目の上端 [px]（録画区間ごと）: {tops}")
+            if tops and max(tops) - min(tops) >= LINE_PITCH_PX / 2:
+                print("  ！注意: 録画区間の間で1行目の位置が半行以上ずれています。行番号を使う特徴量"
+                      "（line_coverage など）は信用できません。rel_ の特徴量は影響を受けません。")
         phases.extend(phase_rows)
         trials.extend(trial_rows)
     add_z_scores(trials, "z_", KEY[:2])
@@ -537,6 +727,11 @@ def run(args):
     print(f"解析完了: {len(seen)}日分 / {len(trials)}試行 / {len(phases)}画面 / {args.out.resolve()}")
     print("  読書画面の quality ok:", sum(t["text_quality_flag"] == "ok" for t in trials),
           "/ 時間切れ:", sum(t["text_timeout"] for t in trials))
+    drift = [t for t in trials if t.get("text_line_method") == "layout"]
+    if drift:
+        print(f"  ドリフト補正: {len(drift)}画面 / 要確認（行の特徴量は欠損値）:",
+              sum(bool(t["text_drift_check"]) for t in drift),
+              "/ 前後の画面を参考に決定:", sum(t["text_drift_ref_used"] for t in drift))
     print("  状態ラベル（平均基準）:", ", ".join(f"{name} {labels[name]}" for name in LABELS))
     print("  状態ラベル（固定閾値・3除外）:", ", ".join(f"{name} {fixed[name]}" for name in LABELS))
     print("  状態ラベル（固定閾値・3は低い）:", ", ".join(f"{name} {fixed13[name]}" for name in LABELS[:4]))
@@ -548,6 +743,10 @@ def discover_sessions(root):
     found, skipped = [], []
     for day in sorted(root.glob("P*/two_day/day*")):
         if not day.is_dir():
+            continue
+        reason = EXCLUDED_DAYS.get((day.parent.parent.name, day.name))
+        if reason:
+            print(f"除外: {day}（{reason}）")
             continue
         sync = day / "sync"
         if (sync / "phase_windows.csv").is_file() and (sync / "synced_gaze_samples.csv").is_file():
@@ -564,6 +763,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="出力先フォルダ")
     parser.add_argument("--sample-hz", type=float, default=SAMPLE_HZ)
     parser.add_argument("--min-valid-ratio", type=float, default=MIN_VALID_RATIO)
+    parser.add_argument("--text-layout", type=Path, default=TEXT_LAYOUT_PATH,
+                        help="measure_text_layout.py で作った本文の位置のCSV。無ければ従来の方法で行を推定")
     args = parser.parse_args()
     try:
         if not args.session:
