@@ -49,8 +49,7 @@ def models():
     return {
         "ベースライン（最多クラス）": m["ベースライン（最多クラス）"],
         "ベースライン（ランダム）": DummyClassifier(strategy="stratified", random_state=T.RANDOM_STATE),
-        "ロジスティック回帰": m["ロジスティック回帰"],
-        "ランダムフォレスト": m["ランダムフォレスト"],
+        **{name: m[name] for name in T.classifier_names()},
     }
 
 
@@ -150,7 +149,7 @@ def main():
 def plot(res, out):
     pids = sorted(res["participant_id"].unique())
     names = list(models())
-    colors = ["#BBBBBB", "#8C8C8C", "#4C72B0", "#55A868"]
+    colors = ["#BBBBBB", "#8C8C8C", "#4C72B0", "#55A868", "#DD8452", "#8172B3"]
     w = 0.8 / len(names)
     fig, ax = plt.subplots(figsize=(max(6, 1.1 * len(pids) + 2), 4))
     for i, (mname, c) in enumerate(zip(names, colors)):

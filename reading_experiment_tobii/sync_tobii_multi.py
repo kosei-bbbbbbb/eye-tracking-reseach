@@ -32,8 +32,13 @@ SUPPORTED = (".tsv", ".csv", ".xlsx")
 # DEFAULT_SESSION を空のままにすると、実行時にフォルダとファイルを選ぶ画面が出る。
 DEFAULT_SESSION = ""        # 例: "results/P001/two_day/day1"
 DEFAULT_COMBINED = ""       # 例: "results/P001/two_day/day1/Project7 Data export5.xlsx"（空なら tobii_01.xlsx などを使う）
-DEFAULT_EXCLUDE = ["Recording1","Recording3"]        # 例: ["Recording1"]（練習中の録画など、同期に使わない録画名）
+DEFAULT_EXCLUDE = []        # 例: ["Recording1"]（練習中の録画など、同期に使わない録画名）
 DEFAULT_RECORDING_UNIT = "us"
+# 録画開始UTCとアプリ時刻の差の確認。QPCで同期している区間では、時計の補正などで数秒ずれても
+# 同期そのものには影響しないので、UTC_WARN_SEC を超えたら注意を表示して続ける。
+# UTC_ERROR_SEC を超えたとき、または --anchor（手動）で同期するときは止める。
+UTC_WARN_SEC = 5
+UTC_ERROR_SEC = 60
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 
@@ -259,8 +264,15 @@ def sync_segment(segment, number, path, manual_us, scale, samples, phases, event
                 epoch = recording_epoch(row)
                 if epoch is not None:
                     utc_difference = float(segment["anchor"]["timestamp"]) - (epoch + (anchor - origin) / 1_000_000)
-                    if abs(utc_difference) > 5:
-                        raise ValueError(f"{path.name} の録画開始UTCがアプリ時刻と{utc_difference:.1f}秒ずれています。対応する録画を確認してください。")
+                    print(f"  区間{number}（{name}）: 録画開始UTCとアプリ時刻の差 {utc_difference:+.2f} 秒")
+                    if abs(utc_difference) > UTC_WARN_SEC:
+                        message = (f"区間{number}（{name}）の録画開始UTCがアプリ時刻と"
+                                   f"{utc_difference:+.1f}秒ずれています。")
+                        if method != "qpc" or abs(utc_difference) > UTC_ERROR_SEC:
+                            raise ValueError(message + "対応する録画を確認してください。")
+                        print(f"  注意: {message}QPCで同期しており、録画との対応も時刻で確認済みなので続けます。"
+                              "（実験中のWindowsの時計の補正などが考えられます。sync_report.csv の"
+                              " utc_difference_sec を区間ごとに確認してください）")
             if row.get("event") == "RecordingEnd":
                 if recording_end is not None or ct is None:
                     raise ValueError(f"{path.name} のRecordingEndが不正です。")

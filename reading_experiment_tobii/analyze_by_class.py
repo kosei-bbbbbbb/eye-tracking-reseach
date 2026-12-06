@@ -134,7 +134,7 @@ def binary(df, cols, out):
             continue
         X, y = sub[cols], (sub["label"] == target).astype(int).to_numpy()
         groups = sub["participant_id"].astype(str).to_numpy()
-        for name in ("ロジスティック回帰", "ランダムフォレスト"):
+        for name in T.classifier_names():
             model = T.models()[name]
             pred, prob = np.zeros(len(y), int), np.zeros(len(y))
             per_bacc, fold_imp = [], []

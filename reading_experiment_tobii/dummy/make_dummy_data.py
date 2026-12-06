@@ -285,6 +285,17 @@ def make_day(rng, pid, pnum, day, person, mode):
     ev(f"RECORDING_SEGMENT_{segment:02d}_END", phase="recording", etype="end")
     ev("EXPERIMENT_END", phase="experiment", etype="end")
 
+    # 本文（実験アプリの <prefix>_selected_stimuli.csv と同じ形）。文字単位（E）の特徴量の計算に使う
+    pool = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわを日本語文章読解視線研究実験結果理解"
+    with (day_dir / f"{prefix}_selected_stimuli.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["presentation_order", "id", "condition", "length", "text"])
+        for t in trials:
+            chars, k = [], 0
+            while len(chars) < t["n_chars"] - 1:
+                k += 1
+                chars.append("。" if k % int(rng.integers(25, 45)) == 0 else pool[int(rng.integers(len(pool)))])
+            w.writerow([t["order"], t["trial_id"], t["cond"], t["n_chars"], "".join(chars) + "。"])
     with (day_dir / f"{prefix}.csv").open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(RESULT_COLUMNS)

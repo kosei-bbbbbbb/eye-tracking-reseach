@@ -6,16 +6,13 @@
     python train_eval.py --features dummy/results/features/trial_features.csv --out dummy/results/model
 
 出力（--out、初期値は results/model）:
-    cv_summary.csv            モデルごとのマクロF1・バランス精度（参加者ごとの平均±SD）、
-                              全参加者まとめのマクロF1（macro_f1_pooled）とクラス別F1
-                              ※参加者ごとのマクロF1は、その参加者に実際にあるクラスだけで計算する
+    cv_summary.csv            モデルごとのマクロF1・バランス精度（参加者ごとの平均±SD）とクラス別F1
     cv_per_participant.csv    参加者ごとの成績
     confusion_<モデル名>.png  混同行列（全参加者分をまとめたもの）
     feature_importance.png    並べ替え重要度（ランダムフォレスト、テスト参加者で計算）
     permutation_test.png      並べ替え検定（--permutations を指定したとき）
 """
 import argparse
-import warnings
 from pathlib import Path
 
 import matplotlib
@@ -32,13 +29,14 @@ from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score
 from sklearn.model_selection import LeaveOneGroupOut
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 # ===== 設定 =====
 FEATURES_CSV = SCRIPT_DIR / "results" / "features" / "trial_features.csv"
 OUT_DIR = SCRIPT_DIR / "results" / "model"
-LABEL_COLUMN = "state_label_hybrid"          # 固定閾値のラベルで比べるなら "state_label_fixed"，平均なら"state_label"，3だけ平均state_label_hybrid
+LABEL_COLUMN = "state_label_hybrid"          # 固定閾値のラベルで比べるなら "state_label_fixed"
 LABEL_NAMES = {                       # 図や表で使う日本語名（この3クラスを分類する）
     "appropriate_understanding": "適正",
     "overconfidence": "過信",
@@ -47,6 +45,9 @@ LABEL_NAMES = {                       # 図や表で使う日本語名（この3
 # 標準化の種類: "zc_" = 参加者×日×難易度ごと（難易度の影響を除く）、"z_" = 参加者×日ごと
 Z_PREFIX = "zc_"
 # 使う特徴量（make_features.py の Z_COLUMNS にある列は Z_PREFIX 付きの列を使う）
+# 使える特徴量の一覧と意味は gaze_features.py の CATALOG、または results/features/features_catalog.csv にある。
+# まとまり（A〜F）ごとに試すなら compare_feature_sets.py、選んだセットの詳しい結果は
+#   python train_eval.py --feature-set "セット名"   （セット名は --list-sets で表示）
 FEATURES = [
     "text_time_per_char_ms",
     "text_fixations_per_char",
@@ -64,7 +65,7 @@ FEATURES = [
 # 使う場合は全員の line_top_px が安定していることを確認してから FEATURES に戻すこと:
 #   text_line_regressions_per_line, text_line_coverage, text_reread_fixation_ratio,
 #   text_first_pass_ratio, text_off_text_fixation_ratio, text_reached_last_line
-RAW_FEATURES = []  # 0/1 なので標準化しないで使う
+RAW_FEATURES = []  # 時間切れ（text_timeout）は特徴量に使わない
 EXCLUDE_TIMEOUT = False   # True にすると45秒の時間切れ試行を除外
 # 除外のルール: 視線の品質OKの読書画面がこの数未満の「参加者×日」は、その日をまるごと分析から外す。
 # （120試行の半分。ルールは結果を見る前に決め、全員に同じように当てはめること）
@@ -72,8 +73,6 @@ MIN_OK_TRIALS_PER_DAY = 60
 # ルールとは別に、記録上の理由で外す参加者×日（例: [("P010", 2)]）。理由は卒論とメモに残すこと
 EXCLUDE_SESSIONS = []
 RANDOM_STATE = 0
-# 参加者にないクラスを予測したときの警告。上のマクロF1の計算で正しく扱っているので表示しない。
-warnings.filterwarnings("ignore", message="y_pred contains classes not in y_true")
 
 
 def setup_japanese_font():
@@ -86,9 +85,30 @@ def setup_japanese_font():
             return
 
 
+class SVMClassifier(SVC):
+    """AUC の計算などに使うスコア（predict_proba）を、判定の強さ（decision_function）から作る SVM。
+
+    scikit-learn 1.9 で SVC(probability=True) が非推奨になり、代わりの CalibratedClassifierCV では
+    件数の偏りへの対処（class_weight）が予測に効かなくなるため、このようにしている。
+    出す値は確率としては較正されていないが、AUC は順位だけを使うので問題ない。
+    """
+
+    def predict_proba(self, X):
+        d = self.decision_function(X)
+        if d.ndim == 1:
+            d = np.c_[-d, d]
+        e = np.exp(d - d.max(axis=1, keepdims=True))
+        return e / e.sum(axis=1, keepdims=True)
+
+
 def models():
+    """比べるモデル。ベースライン3つと、分類器4つ（ロジスティック回帰・ランダムフォレスト・SVM・LightGBM）。
+
+    LightGBM は別にインストールが必要（python -m pip install lightgbm）。入っていなければ飛ばす。
+    どのモデルも、件数の少ないクラス（過信・未理解）の間違いを重く扱う設定（class_weight="balanced"）にしている。
+    """
     rs = RANDOM_STATE
-    return {
+    out = {
         "ベースライン（最多クラス）": DummyClassifier(strategy="most_frequent"),
         "ベースライン（ランダム）": DummyClassifier(strategy="stratified", random_state=rs),
         # 視線を使わず、難易度と文章の長さだけで当てるモデル。
@@ -102,7 +122,42 @@ def models():
             SimpleImputer(strategy="median", keep_empty_features=True),
             RandomForestClassifier(n_estimators=300, min_samples_leaf=5, class_weight="balanced",
                                    random_state=rs, n_jobs=-1)),
+        # SVM（RBFカーネル）。特徴量の大きさをそろえる必要があるので標準化する。
+        # 予測は SVM の判定そのもの（class_weight が効く）を使い、AUC 用のスコアは SVMClassifier が出す。
+        "SVM": make_pipeline(
+            SimpleImputer(strategy="median", keep_empty_features=True), StandardScaler(),
+            SVMClassifier(kernel="rbf", C=1.0, gamma="scale", class_weight="balanced", random_state=rs)),
     }
+    lgbm = _lightgbm(rs)
+    if lgbm is not None:
+        out["LightGBM"] = lgbm
+    return out
+
+
+_LGBM_WARNED = False
+
+
+def _lightgbm(rs):
+    """LightGBM（勾配ブースティング）。データが少ないので、木を小さく・学習率を低めにして過学習を抑える。"""
+    global _LGBM_WARNED
+    try:
+        from lightgbm import LGBMClassifier
+    except ImportError:
+        if not _LGBM_WARNED:
+            print("注意: LightGBM がインストールされていないので、LightGBM は飛ばします"
+                  "（使うときは python -m pip install lightgbm）")
+            _LGBM_WARNED = True
+        return None
+    return make_pipeline(
+        SimpleImputer(strategy="median", keep_empty_features=True),
+        LGBMClassifier(n_estimators=300, learning_rate=0.03, num_leaves=15, min_child_samples=10,
+                       subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
+                       class_weight="balanced", random_state=rs, verbose=-1))
+
+
+def classifier_names():
+    """ベースライン以外のモデル名（使えるものだけ）。"""
+    return [n for n in models() if not n.startswith("ベースライン")]
 
 
 def load(path):
@@ -153,20 +208,9 @@ def cv_predict(model, X, y, groups):
     return pred
 
 
-def macro_f1_present(y_true, y_pred, labels):
-    """その参加者に実際にあるクラスだけでマクロF1を計算する。
-
-    labels をそのまま渡すと、その参加者に1件も無いクラス（例: 未理解が0件の人）が
-    F1 = 0 として平均に入り、モデルの良し悪しと関係なく成績が下がる。
-    無いクラスを予測した分は、実際にあるクラスの再現率の低下として反映される。
-    """
-    present = [l for l in labels if l in set(y_true)]
-    return f1_score(y_true, y_pred, labels=present, average="macro", zero_division=0)
-
-
 def mean_macro_f1(y, pred, groups, labels):
-    return float(np.mean([macro_f1_present(y[groups == g], pred[groups == g], labels)
-                          for g in np.unique(groups)]))
+    return float(np.mean([f1_score(y[groups == g], pred[groups == g], labels=labels,
+                                   average="macro", zero_division=0) for g in np.unique(groups)]))
 
 
 def permutation_test(df, X, y, groups, labels, n_perm, model_name, out):
@@ -237,8 +281,55 @@ def main():
     ap.add_argument("--out", type=Path, default=OUT_DIR, help="出力先フォルダ")
     ap.add_argument("--permutations", type=int, default=0, help="並べ替え検定の回数（0なら行わない）")
     ap.add_argument("--perm-model", default="ロジスティック回帰", help="並べ替え検定に使うモデル")
+    ap.add_argument("--feature-set", default=None,
+                    help="compare_feature_sets.py の FEATURE_SETS にあるセット名を指定すると、その特徴量で実行する"
+                         "（出力は results/model_sets/<セット名>）。--list-sets で一覧を表示")
+    ap.add_argument("--all-sets", action="store_true", help="FEATURE_SETS のすべてのセットで順に実行する")
+    ap.add_argument("--list-sets", action="store_true", help="FEATURE_SETS のセット名を表示して終わる")
+    ap.add_argument("--min-ok-trials", type=int, default=None,
+                    help="除外のルール（品質OKの読書画面がこの数未満の参加者×日を除外）を一時的に変える。"
+                         "Wine など練習用データで確かめるときは 0 にする")
     args = ap.parse_args()
+    if args.min_ok_trials is not None:
+        global MIN_OK_TRIALS_PER_DAY
+        MIN_OK_TRIALS_PER_DAY = args.min_ok_trials
     setup_japanese_font()
+
+    if args.list_sets or args.feature_set or args.all_sets:
+        from compare_feature_sets import FEATURE_SETS
+        if args.list_sets:
+            for name, feats in FEATURE_SETS.items():
+                print(f"{name}（{len(feats)}個）: " + ", ".join(f.replace("text_", "") for f in feats))
+            return
+        names = list(FEATURE_SETS) if args.all_sets else [args.feature_set]
+        unknown = [n for n in names if n not in FEATURE_SETS]
+        if unknown:
+            raise SystemExit(f"セット {unknown} がありません。--list-sets で一覧を確認してください。")
+        global FEATURES
+        default_out = args.out == OUT_DIR
+        rows = []
+        for name in names:
+            FEATURES = list(FEATURE_SETS[name])
+            out = SCRIPT_DIR / "results" / "model_sets" / name if default_out else args.out / name
+            print(f"\n################ 特徴量セット: {name} ################")
+            summary = run(args, out)
+            rows.append(summary.assign(feature_set=name))
+        if len(rows) > 1:
+            allres = pd.concat(rows)
+            path = (SCRIPT_DIR / "results" / "model_sets" if default_out else args.out) / "all_sets_summary.csv"
+            allres.to_csv(path, index=False, encoding="utf-8-sig")
+            print("\n=== 全セットのまとめ（マクロF1 / バランス精度、参加者ごとの平均） ===")
+            for _, r in allres[~allres["model"].str.startswith("ベースライン")].iterrows():
+                print(f"  {r['feature_set']:<16} {r['model']:<10} マクロF1 {r['macro_f1_mean']:.3f}   "
+                      f"バランス精度 {r['balanced_acc_mean']:.3f}")
+            print(f"保存しました: {path}")
+        return
+    run(args, args.out)
+
+
+def run(args, out):
+    """FEATURES の特徴量で、参加者単位の1人抜き交差検証を行い、表と図を out に保存する。"""
+    args.out = out
     args.out.mkdir(parents=True, exist_ok=True)
 
     df, cols = load(args.features)
@@ -259,8 +350,7 @@ def main():
             model.fit(Xm.iloc[train], y[train])
             pred[test] = model.predict(Xm.iloc[test])
             per_part.append({"model": name, "participant_id": groups[test[0]], "n": len(test),
-                             "macro_f1": macro_f1_present(y[test], pred[test], labels),
-                             "classes_present": len(set(y[test])),
+                             "macro_f1": f1_score(y[test], pred[test], labels=labels, average="macro", zero_division=0),
                              "balanced_acc": balanced_accuracy_score(y[test], pred[test])})
             if name == "ランダムフォレスト":
                 imp = permutation_importance(model, Xm.iloc[test], y[test], scoring="f1_macro",
@@ -270,8 +360,6 @@ def main():
         per_class = f1_score(y, pred, labels=labels, average=None, zero_division=0)
         summary.append({"model": name,
                         "macro_f1_mean": pp["macro_f1"].mean(), "macro_f1_sd": pp["macro_f1"].std(),
-                        # 全参加者の予測をまとめて1回計算したマクロF1（参加者ごとの件数の偏りに強い）
-                        "macro_f1_pooled": f1_score(y, pred, labels=labels, average="macro", zero_division=0),
                         "balanced_acc_mean": pp["balanced_acc"].mean(), "balanced_acc_sd": pp["balanced_acc"].std(),
                         **{f"f1_{l}": v for l, v in zip(labels, per_class)}})
         plot_confusion(y, pred, labels, name, args.out)
@@ -283,14 +371,14 @@ def main():
 
     print("=== 参加者単位の交差検証の結果（平均 ± SD） ===")
     for _, r in summary.iterrows():
-        print(f"{r['model']:<20} マクロF1 {r['macro_f1_mean']:.3f} ± {r['macro_f1_sd']:.3f}"
-              f"（全体 {r['macro_f1_pooled']:.3f}）   "
+        print(f"{r['model']:<20} マクロF1 {r['macro_f1_mean']:.3f} ± {r['macro_f1_sd']:.3f}   "
               f"バランス精度 {r['balanced_acc_mean']:.3f} ± {r['balanced_acc_sd']:.3f}   "
               + "  ".join(f"F1[{l}] {r[f'f1_{l}']:.2f}" for l in labels))
     print(f"\n（3クラスのチャンスレベル: バランス精度 ≈ {1 / len(labels):.3f}）")
     print(f"図と表を保存しました: {args.out.resolve()}")
     if args.permutations:
         permutation_test(df, X, y, groups, labels, args.permutations, args.perm_model, args.out)
+    return summary
 
 
 if __name__ == "__main__":

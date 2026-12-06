@@ -62,7 +62,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--features", type=Path, default=T.FEATURES_CSV, help="trial_features.csv の場所")
     ap.add_argument("--out", type=Path, default=T.SCRIPT_DIR / "results" / "adaptation", help="出力先フォルダ")
-    ap.add_argument("--model", default="ロジスティック回帰", choices=["ロジスティック回帰", "ランダムフォレスト"])
+    ap.add_argument("--model", default="ロジスティック回帰", choices=T.classifier_names(),
+                    help="使うモデル（ロジスティック回帰・ランダムフォレスト・SVM・LightGBM）")
     ap.add_argument("--own-weight", type=float, default=1.0,
                     help="C で本人の1日目の各試行に付ける重み（他の人の試行は1）。"
                          "本人のデータは他の人より少ないので、5〜10 などにすると本人に強く合わせられる")
