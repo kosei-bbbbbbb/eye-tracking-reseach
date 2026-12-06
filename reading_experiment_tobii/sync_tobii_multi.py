@@ -32,7 +32,7 @@ SUPPORTED = (".tsv", ".csv", ".xlsx")
 # DEFAULT_SESSION を空のままにすると、実行時にフォルダとファイルを選ぶ画面が出る。
 DEFAULT_SESSION = ""        # 例: "results/P001/two_day/day1"
 DEFAULT_COMBINED = ""       # 例: "results/P001/two_day/day1/Project7 Data export5.xlsx"（空なら tobii_01.xlsx などを使う）
-DEFAULT_EXCLUDE = []        # 例: ["Recording1"]（練習中の録画など、同期に使わない録画名）
+DEFAULT_EXCLUDE = ["Recording1","Recording3"]        # 例: ["Recording1"]（練習中の録画など、同期に使わない録画名）
 DEFAULT_RECORDING_UNIT = "us"
 SCRIPT_DIR = Path(__file__).resolve().parent
 
