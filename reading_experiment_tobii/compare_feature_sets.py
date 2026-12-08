@@ -56,7 +56,7 @@ EXTRA_RAW = []
 
 # gaze_features.py の特徴量の一覧から、まとまり（A〜F）ごとのセットと「全部」のセットを自動で追加する。
 # False にすると、上の FEATURE_SETS だけを比べる。
-ADD_CATEGORY_SETS = True
+ADD_CATEGORY_SETS = False
 AUTO_EXCLUDE = ["text_timeout"]   # 自動のセットに入れない特徴量（時間切れは使わない方針）
 
 
@@ -76,6 +76,8 @@ def category_sets():
 
 if ADD_CATEGORY_SETS:
     FEATURE_SETS = {**FEATURE_SETS, **category_sets()}
+
+    
 
 
 def columns(df, feats):
