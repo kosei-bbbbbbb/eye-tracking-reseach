@@ -34,29 +34,72 @@ from sklearn.model_selection import LeaveOneGroupOut
 
 import train_eval as T
 
-# ===== 比べる特徴量セット =====
-# 名前: 特徴量のリスト（make_features.py の列名から "text_" 付きで書く。Z_PREFIX の列があればそれを使う）
-# 「なぜこのセットを試すのか」をコメントに書いておくと、卒論で説明しやすい。
-TIME = ["text_time_per_char_ms"]                                      # 読む速さ
-FIXATION = ["text_fixations_per_char", "text_fixation_mean_ms",
-            "text_fixation_sd_ms", "text_fixations_per_sec"]           # 注視の量と長さ
-MOVEMENT = ["text_regression_rate", "text_forward_saccade_mean_px"]    # 行内の視線の動き
-LINE = ["text_rel_line_regressions_per_line", "text_rel_line_returns_per_line"]  # 行をまたぐ動き
-PUPIL = ["text_pupil_mean_mm"]                                         # 認知負荷
+# ===== まとまり：features_catalog.csv の category（A〜F）と同じ名前 =====
+# カタログから足すときは、category 列の文字と同じリストに、name 列をコピーして入れる。
+A = ["text_time_per_char_ms",                 # 時間・量
+     "text_fixations_per_char", "text_fixations_per_sec"]
+B = ["text_fixation_mean_ms", "text_fixation_sd_ms","text_fix_median_ms","text_fixation_max_ms","text_fix_skewness"]          # 注視時間の分布
+C = ["text_sacc_amp_mean_px","text_forward_saccade_mean_px","text_sacc_amp_sd_px","text_sacc_vel_mean_pxps","text_sacc_peak_vel_mean_pxps","text_sacc_vel_max_pxps",
+     "text_saccade_count","text_saccades_per_sec","text_vertical_move_mean_px"]                          # サッカード
+D = ["text_within_line_regressions",           # 行内の読み戻しの回数
+     "text_regression_rate",                   # 読み戻しの割合（行内＋前の行）
+     "text_regression_dist_mean_px",           # 行内の読み戻しの距離の平均
+     "text_rel_line_regressions",              # 前の行に戻った回数（相対）
+     "text_rel_line_regression_rate",          # 前の行に戻った割合（相対）
+     "text_rel_line_returns_per_line",         # 改行の回数（行数あたり、相対）
+]         
+E = []                                        # 文字単位（AOI）。行の推定を使うので今は空
+F = ["text_pupil_mean_mm",           # 瞳孔径の平均
+     "text_pupil_sd_mm",             # 瞳孔径の標準偏差
+     "text_pupil_max_mm",            # 瞳孔径の最大値
+     "text_pupil_change_mean_mm",    # 最初の1秒を基準にした変化量の平均
+     "text_pupil_change_max_mm",     # 最初の1秒を基準にした変化量の最大値
+     "text_blinks_per_min"]          # 1分あたりのまばたきの回数                                  # 瞳孔・まばたき
+
+# A〜F の中から、よく使うものだけを取り出したもの
+TIME = ["text_time_per_char_ms"]                                          # A の中の読む速さ
+LINE = ["text_rel_line_regressions_per_line", "text_rel_line_returns_per_line"]  # D の中の行をまたぐ動き
+# 田中（2025）の眼球運動指標 9個（AOI指標とウィンドウ特徴量は課題が違うので使わない）
+TANAKA = ["text_sac_fix_ratio", "text_sacc_total_ms", "text_fixation_total_ms",
+          "text_fix_x_sd_px", "text_sacc_vel_mean_pxps", "text_sacc_vel_sd_pxps",
+          "text_sacc_vel_range_pxps", "text_fix_mode_ms", "text_pupil_sd_mm"]
+ORIGINAL10 = ["text_time_per_char_ms", "text_fixations_per_char", "text_fixations_per_sec",
+              "text_fixation_mean_ms", "text_fixation_sd_ms", "text_forward_saccade_mean_px",
+              "text_regression_rate", "text_rel_line_regressions_per_line",
+              "text_rel_line_returns_per_line", "text_pupil_mean_mm"]
+# ===== 最初の10個を区分（A〜F）ごとに分けたもの =====
+A0= ["text_time_per_char_ms",                  # 1文字あたりの読解時間
+     "text_fixations_per_char",                # 1文字あたりの注視回数
+     "text_fixations_per_sec"]                 # 1秒あたりの注視回数
+B0= ["text_fixation_mean_ms",                  # 注視時間の平均
+     "text_fixation_sd_ms"]                    # 注視時間の標準偏差
+C0= ["text_forward_saccade_mean_px"]           # 行内で右へ進む距離の平均
+D0= ["text_regression_rate",                   # 読み戻しの割合
+     "text_rel_line_regressions_per_line",     # 前の行に戻った回数（行数あたり）
+     "text_rel_line_returns_per_line"]         # 改行の回数（行数あたり）
+E0= []                                         # 文字単位（最初の10個には入っていない）
+F0= ["text_pupil_mean_mm"]                     # 瞳孔径の平均
+
+ORIGINAL10 = A0 + B0 + C0 + D0 + E0 + F0             # 最初の10個（全部）
 
 FEATURE_SETS = {
-    "全部（現在の設定）": TIME + FIXATION + MOVEMENT + LINE + PUPIL,
-    "瞳孔なし": TIME + FIXATION + MOVEMENT + LINE,                     # 瞳孔は明るさの影響を受けやすい
-    "読む速さ・注視のみ": TIME + FIXATION,                             # 一番基本的な読み方の量
-    "視線の動きのみ": MOVEMENT + LINE,                                 # 読み戻し・行の移動（過信の仮説: 浅く読む）
-    "読む速さ＋行をまたぐ動き": TIME + LINE,                           # 少数で説明しやすいセット
+    "全部（A〜Fの主なもの）": A + B + C + D + E + F,
+    "瞳孔なし": A + B + C + D + E,
+    "時間・量＋注視時間（A＋B）": A + B,
+    "時間・量＋注視(A0+B0)":A0 +B0,
+    "視線の動きのみ（C＋D）": C + D,
+    "視線の動きのみ（C0＋D0）": C0 + D0,
+    "読む速さ＋行をまたぐ動き": TIME + LINE,
+    "たなじん先輩":TANAKA,
+    "元の10":ORIGINAL10,
+    "元読み戻し+読む速さ": A0 + D0,  
 }
 # 0/1 の特徴量（時間切れなど）をどのセットにも加える場合はここに書く（今は使わない方針）
 EXTRA_RAW = []
 
 # gaze_features.py の特徴量の一覧から、まとまり（A〜F）ごとのセットと「全部」のセットを自動で追加する。
 # False にすると、上の FEATURE_SETS だけを比べる。
-ADD_CATEGORY_SETS = False
+ADD_CATEGORY_SETS = True
 AUTO_EXCLUDE = ["text_timeout"]   # 自動のセットに入れない特徴量（時間切れは使わない方針）
 
 
@@ -76,14 +119,15 @@ def category_sets():
 
 if ADD_CATEGORY_SETS:
     FEATURE_SETS = {**FEATURE_SETS, **category_sets()}
-
+_cat = category_sets()
+FEATURE_SETS["読む速さ＋行＋サッカード"] = TIME + LINE + _cat["C. サッカード"]
     
 
 
 def columns(df, feats):
     """特徴量の列名（Z_PREFIX の列があればそれ）を返す。ない列・半分以上が空の列は飛ばして注意を出す。"""
     cols, skipped = [], []
-    for f in feats:
+    for f in dict.fromkeys(feats):          # 同じ特徴量が2回書かれていても1回だけ使う
         z = f"{T.Z_PREFIX}{f}"
         name = z if z in df else f
         if name not in df or df[name].notna().mean() < 0.5:
@@ -142,7 +186,10 @@ def main():
     ap.add_argument("--model", default="ロジスティック回帰", choices=T.classifier_names(),
                     help="使うモデル（ロジスティック回帰・ランダムフォレスト・SVM・LightGBM）")
     ap.add_argument("--all-days", action="store_true", help="1日目だけでなく、2日目も含めた全データで比べる")
+    ap.add_argument("--exclude-prior", action="store_true", help="文章の内容を前から知っていた試行を除外する")
     args = ap.parse_args()
+    if args.exclude_prior:
+        T.EXCLUDE_PRIOR_KNOWLEDGE = True
     T.setup_japanese_font()
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -153,7 +200,7 @@ def main():
     days = "全日" if args.all_days else "1日目のみ"
     labels = [l for l in T.LABEL_NAMES.values() if l in set(df["label"])]
     model = T.models()[args.model]
-    print(f"使う日: {days} / {len(df)}試行 / {df['participant_id'].nunique()}人 / "
+    print(f"使う日: {days} / 知っていた試行: {'除外' if T.EXCLUDE_PRIOR_KNOWLEDGE else '含む'} / {len(df)}試行 / {df['participant_id'].nunique()}人 / "
           f"ラベル {T.LABEL_COLUMN} / 標準化 {T.Z_PREFIX} / モデル {args.model}")
     print(df["label"].value_counts().to_string(), "\n")
 
@@ -170,7 +217,7 @@ def main():
     res.to_csv(args.out / "feature_sets_result.csv", index=False, encoding="utf-8-sig")
 
     meta = {"実行日時": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "モデル": args.model,
-            "使った日": days, "ラベル": T.LABEL_COLUMN, "標準化": T.Z_PREFIX, "参加者数": df["participant_id"].nunique(),
+            "使った日": days, "知っていた試行": "除外" if T.EXCLUDE_PRIOR_KNOWLEDGE else "含む", "ラベル": T.LABEL_COLUMN, "標準化": T.Z_PREFIX, "参加者数": df["participant_id"].nunique(),
             "試行数": len(df)}
     hist_path = args.out / "feature_sets_history.csv"
     old = [pd.read_csv(hist_path, encoding="utf-8-sig")] if hist_path.exists() else []

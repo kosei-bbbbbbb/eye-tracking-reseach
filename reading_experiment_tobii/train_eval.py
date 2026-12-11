@@ -67,6 +67,10 @@ FEATURES = [
 #   text_first_pass_ratio, text_off_text_fixation_ratio, text_reached_last_line
 RAW_FEATURES = []  # 時間切れ（text_timeout）は特徴量に使わない
 EXCLUDE_TIMEOUT = False   # True にすると45秒の時間切れ試行を除外
+# 文章の内容を前から知っていた試行を除外する（行動ログの prior_knowledge 列）
+EXCLUDE_PRIOR_KNOWLEDGE = False   # True にすると除外（--exclude-prior でも切り替えられる）
+PRIOR_KNOWLEDGE_COLUMN = "prior_knowledge"
+PRIOR_KNOWLEDGE_KNEW = 1          # 「知っていた」を表す値（実験アプリの記録に合わせる）
 # 除外のルール: 視線の品質OKの読書画面がこの数未満の「参加者×日」は、その日をまるごと分析から外す。
 # （120試行の半分。ルールは結果を見る前に決め、全員に同じように当てはめること）
 MIN_OK_TRIALS_PER_DAY = 60
@@ -169,6 +173,13 @@ def load(path):
     if EXCLUDE_TIMEOUT:
         df = df[df["text_timeout"] == 0]
     df = df[df[LABEL_COLUMN].isin(LABEL_NAMES)].copy()
+    if EXCLUDE_PRIOR_KNOWLEDGE:
+        if PRIOR_KNOWLEDGE_COLUMN not in df:
+            raise ValueError(f"{PRIOR_KNOWLEDGE_COLUMN} 列がありません。make_features.py を実行し直してください。")
+        knew = pd.to_numeric(df[PRIOR_KNOWLEDGE_COLUMN], errors="coerce") == PRIOR_KNOWLEDGE_KNEW
+        print(f"内容を知っていた試行を除外: {int(knew.sum())} 試行（参加者ごと: "
+              + ", ".join(f"{p} {n}" for p, n in knew.groupby(df["participant_id"]).sum().astype(int).items()) + "）")
+        df = df[~knew]
     print(f"全試行 {n_all} → 視線の品質OK {n_quality} → 分析に使う3クラス {len(df)}")
     df["label"] = df[LABEL_COLUMN].map(LABEL_NAMES)
     cols = []
@@ -289,7 +300,12 @@ def main():
     ap.add_argument("--min-ok-trials", type=int, default=None,
                     help="除外のルール（品質OKの読書画面がこの数未満の参加者×日を除外）を一時的に変える。"
                          "Wine など練習用データで確かめるときは 0 にする")
+    ap.add_argument("--exclude-prior", action="store_true",
+                    help="文章の内容を前から知っていた試行を除外する（EXCLUDE_PRIOR_KNOWLEDGE = True と同じ）")
     args = ap.parse_args()
+    if args.exclude_prior:
+        global EXCLUDE_PRIOR_KNOWLEDGE
+        EXCLUDE_PRIOR_KNOWLEDGE = True
     if args.min_ok_trials is not None:
         global MIN_OK_TRIALS_PER_DAY
         MIN_OK_TRIALS_PER_DAY = args.min_ok_trials

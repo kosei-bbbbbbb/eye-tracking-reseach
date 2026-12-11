@@ -59,6 +59,7 @@ BIG_JUMP_LINES = 1.5         # 縦にこの行数以上（上下どちらでも�
 # --- 注視時間 ---
 LONG_FIX_MS = 500            # これ以上の注視を「長い注視」とする
 SHORT_FIX_MS = 150           # これ未満の注視を「短い注視」とする
+FIX_MODE_BIN_MS = 20         # 注視時間の最頻値を求めるときの刻み（田中2025と同じ20ms）
 
 # --- 文字単位（AOI） ---
 AOI_CHARS = 1                # AOI の大きさ（何文字を1つの領域にするか）。1 = 文字単位。
@@ -88,6 +89,7 @@ CATALOG = [
     dict(name="text_fixations_per_char", cat="A", desc="1文字あたりの注視回数（本文欄の左右の範囲の注視）"),
     dict(name="text_fixations_per_sec", cat="A", desc="1秒あたりの注視回数"),
     dict(name="text_fixation_time_ratio", cat="A", desc="画面の表示時間のうち注視していた時間の割合"),
+    dict(name="text_fixation_total_ms", cat="A", desc="注視時間の合計（ms）［田中2025: Fixation_Total_Time］"),
     dict(name="text_gaze_lost_ratio", cat="A", desc="視線を検出できなかった割合（60Hzで期待されるサンプル数に対して）"),
     # ---- B. 注視時間の分布 ----
     dict(name="text_fixation_mean_ms", cat="B", desc="注視時間の平均（ms）"),
@@ -97,16 +99,22 @@ CATALOG = [
     dict(name="text_fix_long_ratio", cat="B", desc=f"長い注視（{LONG_FIX_MS}ms以上）の割合"),
     dict(name="text_fix_short_ratio", cat="B", desc=f"短い注視（{SHORT_FIX_MS}ms未満）の割合"),
     dict(name="text_fix_skewness", cat="B", desc="注視時間の分布の歪度（正 = 長い注視が一部にある）"),
+    dict(name="text_fix_mode_ms", cat="B", desc=f"注視時間の最頻値（{FIX_MODE_BIN_MS}ms刻み）［田中2025: Fixation_Duration_Mode］"),
     # ---- C. サッカード ----
     dict(name="text_sacc_amp_mean_px", cat="C", desc="注視から次の注視への移動距離の平均（px）"),
     dict(name="text_sacc_amp_sd_px", cat="C", desc="注視から次の注視への移動距離の標準偏差（px）"),
     dict(name="text_forward_saccade_mean_px", cat="C", desc="行内で右へ進むときの移動距離の平均（px）"),
-    dict(name="text_sacc_vel_mean_pxps", cat="C", desc="サッカード中の視線の速度の平均（px/秒。60Hzなので目安）"),
+    dict(name="text_sacc_vel_mean_pxps", cat="C", desc="サッカード中の視線の速度の平均（px/秒。60Hzなので目安）［田中2025: Saccade_Speed_Mean］"),
     dict(name="text_sacc_peak_vel_mean_pxps", cat="C", desc="サッカードごとの最大速度の平均（px/秒。60Hzなので目安）"),
     dict(name="text_sacc_vel_max_pxps", cat="C", desc="サッカードの最大速度の最大値（px/秒。60Hzなので目安）"),
     dict(name="text_saccade_count", cat="C", desc="サッカードの回数（Tobiiの判定）"),
     dict(name="text_saccades_per_sec", cat="C", desc="1秒あたりのサッカードの回数"),
     dict(name="text_vertical_move_mean_px", cat="C", desc="注視から次の注視への縦方向の移動量の平均（px、絶対値）"),
+    dict(name="text_sac_fix_ratio", cat="C", desc="サッカードの回数 ÷（サッカード＋注視の回数）［田中2025: Sac_Fix_Ratio］"),
+    dict(name="text_sacc_total_ms", cat="C", desc="サッカードの合計時間（ms。60Hzのサンプル数から計算）［田中2025: Saccade_Total_Time］"),
+    dict(name="text_sacc_vel_sd_pxps", cat="C", desc="サッカード中の視線の速度の標準偏差（px/秒）［田中2025: Saccade_Speed_SD］"),
+    dict(name="text_sacc_vel_range_pxps", cat="C", desc="サッカード中の視線の速度の最大 − 最小（px/秒）［田中2025: Saccade_Speed_Range］"),
+    dict(name="text_fix_x_sd_px", cat="C", desc="注視の横（x）座標の標準偏差（px）［田中2025: Pos_X_SD］"),
     # ---- D. 読み戻し・行の動き ----
     dict(name="text_within_line_regressions", cat="D", desc="行内の読み戻しの回数"),
     dict(name="text_regression_rate", cat="D", desc="読み戻しの割合（行内＋前の行、注視の移動のうち）"),
@@ -133,7 +141,7 @@ CATALOG = [
     dict(name="text_aoi_last_sentence_rel", cat="E", desc="最後の文への注視時間の割合 ÷ 最後の文の文字数の割合（1 = 文字数どおり）", line=True),
     # ---- F. 瞳孔・まばたき ----
     dict(name="text_pupil_mean_mm", cat="F", desc="瞳孔径の平均（mm）"),
-    dict(name="text_pupil_sd_mm", cat="F", desc="瞳孔径の標準偏差（mm）"),
+    dict(name="text_pupil_sd_mm", cat="F", desc="瞳孔径の標準偏差（mm）［田中2025: Pupil_Diameter_SD］"),
     dict(name="text_pupil_max_mm", cat="F", desc="瞳孔径の最大値（mm）"),
     dict(name="text_pupil_change_mean_mm", cat="F", desc=f"最初の{PUPIL_BASELINE_S}秒を基準にした瞳孔径の変化量の平均（mm）"),
     dict(name="text_pupil_change_max_mm", cat="F", desc=f"最初の{PUPIL_BASELINE_S}秒を基準にした瞳孔径の変化量の最大値（mm）"),
@@ -248,6 +256,7 @@ def trial_features(samples, fixations, trial, window, hz, base):
             "text_time_per_char_ms": duration * 1000 / length if length else None,
             "text_fixations_per_char": len(inside) / length if length and fixations else None,
             "text_fixation_time_ratio": total_fix_s / duration if total_fix_s is not None and duration else None,
+            "text_fixation_total_ms": sum(durs) if fixations else None,
             "text_gaze_lost_ratio": 1 - min(1.0, valid_ratio) if valid_ratio is not None else None,
         })
 
@@ -257,6 +266,7 @@ def trial_features(samples, fixations, trial, window, hz, base):
             "text_fix_long_ratio": sum(d >= LONG_FIX_MS for d in durs) / len(durs) if durs else None,
             "text_fix_short_ratio": sum(d < SHORT_FIX_MS for d in durs) / len(durs) if durs else None,
             "text_fix_skewness": _skew(durs),
+            "text_fix_mode_ms": fixation_mode(durs),
         })
 
     if ENABLED["C"]:
@@ -264,7 +274,15 @@ def trial_features(samples, fixations, trial, window, hz, base):
         vert = [abs(b["y"] - a["y"]) for a, b in zip(inside, inside[1:])]
         vel_all, peaks = saccade_velocities(samples, period)
         n_sacc = _num(base.get("saccade_count"))
+        n_fix = _num(base.get("fixation_count"))
+        n_sacc_samples = sum("saccade" == (r.get("movement_type") or "").strip().casefold() for r in samples)
+        xs_all = [f["x"] for f in fixations]
         out.update({
+            "text_sac_fix_ratio": n_sacc / (n_sacc + n_fix) if n_sacc is not None and n_fix is not None and n_sacc + n_fix else None,
+            "text_sacc_total_ms": n_sacc_samples * period / 1000 if n_sacc is not None else None,
+            "text_sacc_vel_sd_pxps": _sd(vel_all),
+            "text_sacc_vel_range_pxps": max(vel_all) - min(vel_all) if vel_all else None,
+            "text_fix_x_sd_px": _sd(xs_all),
             "text_sacc_amp_mean_px": _mean(amps),
             "text_sacc_amp_sd_px": _sd(amps),
             "text_sacc_vel_mean_pxps": _mean(vel_all),
@@ -280,6 +298,15 @@ def trial_features(samples, fixations, trial, window, hz, base):
     if ENABLED["F"]:
         out.update(pupil_blink_features(samples, window, period))
     return out
+
+
+def fixation_mode(durs):
+    """注視時間を FIX_MODE_BIN_MS 刻みに切り下げたときの最頻値（同数のときは短いほう）。田中（2025）と同じ定義。"""
+    if not durs:
+        return None
+    counts = Counter(math.floor(d / FIX_MODE_BIN_MS) * FIX_MODE_BIN_MS for d in durs)
+    top = max(counts.values())
+    return min(k for k, c in counts.items() if c == top)
 
 
 def saccade_velocities(samples, period):
