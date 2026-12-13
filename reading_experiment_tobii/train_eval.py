@@ -43,23 +43,16 @@ LABEL_NAMES = {                       # 図や表で使う日本語名（この3
     "non_understanding": "未理解",
 }
 # 標準化の種類: "zc_" = 参加者×日×難易度ごと（難易度の影響を除く）、"z_" = 参加者×日ごと
-Z_PREFIX = "zc_"
+Z_PREFIX = "z_"
 # 使う特徴量（make_features.py の Z_COLUMNS にある列は Z_PREFIX 付きの列を使う）
 # 使える特徴量の一覧と意味は gaze_features.py の CATALOG、または results/features/features_catalog.csv にある。
 # まとまり（A〜F）ごとに試すなら compare_feature_sets.py、選んだセットの詳しい結果は
 #   python train_eval.py --feature-set "セット名"   （セット名は --list-sets で表示）
 FEATURES = [
-    "text_time_per_char_ms",
-    "text_fixations_per_char",
-    "text_fixation_mean_ms",
-    "text_fixation_sd_ms",
-    "text_fixations_per_sec",
-    "text_regression_rate",
-    "text_forward_saccade_mean_px",
-    "text_pupil_mean_mm",
-    # 行に関する特徴量は、行番号を使わない「相対的な動き」の版を使う（縦方向の精度が低い参加者でも計算できる）
-    "text_rel_line_regressions_per_line",   # 前の行に戻った回数（行数あたり）
-    "text_rel_line_returns_per_line",       # 改行の回数（行数あたり）。何行分読み進めたかの目安
+    "text_fixations_per_char",   # 1文字あたりの注視回数（A）
+    "text_fixations_per_sec",    # 1秒あたりの注視回数（A）
+    "text_fixation_mean_ms",     # 注視時間の平均（B）
+    "text_fixation_sd_ms",       # 注視時間の標準偏差（B）
 ]
 # 行番号（1行目の位置の推定）を使う特徴量。縦方向の精度が低い参加者（P005など）では信用できないので、
 # 使う場合は全員の line_top_px が安定していることを確認してから FEATURES に戻すこと:

@@ -82,24 +82,38 @@ F0= ["text_pupil_mean_mm"]                     # 瞳孔径の平均
 
 ORIGINAL10 = A0 + B0 + C0 + D0 + E0 + F0             # 最初の10個（全部）
 
+TIME_ONLY = ["text_time_per_char_ms"]                                   # 時間だけ（アイトラッカー不要）
+GAZE_A = ["text_fixations_per_char", "text_fixations_per_sec",
+          "text_fixation_time_ratio", "text_fixation_total_ms"]         # Aの中の視線の量だけ
+NO_TIME = ["text_time_per_char_ms", "text_read_time_s"]   # 時間の特徴量（アイトラッカーなしで測れるもの）
+RATE_ONLY = ["text_fixations_per_sec", "text_fixation_time_ratio", "text_fixation_mean_ms",
+             "text_regression_rate", "text_rel_line_regression_rate",
+             "text_sacc_amp_mean_px", "text_forward_saccade_mean_px"]
 FEATURE_SETS = {
-    "全部（A〜Fの主なもの）": A + B + C + D + E + F,
+    #"全部（A〜Fの主なもの）": A + B + C + D + E + F,
     "瞳孔なし": A + B + C + D + E,
+    "もと瞳孔なし":A0+B0+C0+D0+E0,
     "時間・量＋注視時間（A＋B）": A + B,
     "時間・量＋注視(A0+B0)":A0 +B0,
     "視線の動きのみ（C＋D）": C + D,
     "視線の動きのみ（C0＋D0）": C0 + D0,
     "読む速さ＋行をまたぐ動き": TIME + LINE,
-    "たなじん先輩":TANAKA,
-    "元の10":ORIGINAL10,
-    "元読み戻し+読む速さ": A0 + D0,  
+    #"たなじん先輩":TANAKA,
+    #"元の10":ORIGINAL10,
+    "元読み戻し+読む速さ（A0+D0）": A0 + D0,
+    "読み戻し+読む速さ(A+D)"  : A + D,
+    #"時間のみ": TIME_ONLY,
+    "A＋D（時間なし）": [f for f in A + D if f not in NO_TIME],
+    "A0＋D0（時間なし）": [f for f in A0 + D0 if f not in NO_TIME],
+    "時間に左右されない特徴量だけ": RATE_ONLY,
+    
 }
 # 0/1 の特徴量（時間切れなど）をどのセットにも加える場合はここに書く（今は使わない方針）
 EXTRA_RAW = []
 
 # gaze_features.py の特徴量の一覧から、まとまり（A〜F）ごとのセットと「全部」のセットを自動で追加する。
 # False にすると、上の FEATURE_SETS だけを比べる。
-ADD_CATEGORY_SETS = True
+ADD_CATEGORY_SETS = False
 AUTO_EXCLUDE = ["text_timeout"]   # 自動のセットに入れない特徴量（時間切れは使わない方針）
 
 
@@ -122,6 +136,17 @@ if ADD_CATEGORY_SETS:
 _cat = category_sets()
 FEATURE_SETS["読む速さ＋行＋サッカード"] = TIME + LINE + _cat["C. サッカード"]
     
+A_NOLOST = [f for f in _cat["A. 時間・量"] if f != "text_gaze_lost_ratio"]
+FEATURE_SETS["A. 時間・量（検出できなかった割合を除く）"] = A_NOLOST
+FEATURE_SETS["Aの視線の量だけ（時間なし）"] = GAZE_A
+FEATURE_SETS["瞳孔なし（時間なし）"] = [f for f in FEATURE_SETS["瞳孔なし"]
+                                     if f not in ("text_time_per_char_ms", "text_read_time_s")]
+FEATURE_SETS["もと瞳孔なし（時間なし）"] = [f for f in FEATURE_SETS["もと瞳孔なし"]
+                                     if f not in ("text_time_per_char_ms", "text_read_time_s")]
+FEATURE_SETS["A(検出できなかったものを除く)時間なし"] = [f for f in FEATURE_SETS["A. 時間・量（検出できなかった割合を除く）"]
+                                     if f not in ("text_time_per_char_ms", "text_read_time_s")]
+FEATURE_SETS["時間・量＋注視(A0+B0)時間なし"] = [f for f in FEATURE_SETS["時間・量＋注視(A0+B0)"]
+                                     if f not in ("text_time_per_char_ms", "text_read_time_s")]
 
 
 def columns(df, feats):
